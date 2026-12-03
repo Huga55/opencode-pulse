@@ -52,7 +52,9 @@ Add these Actions repository secrets:
 - `ANDROID_KEY_PASSWORD`
 
 The release workflow builds a signed APK and attaches it to a GitHub Release.
-Push a `vMAJOR.MINOR.PATCH` tag, or run the workflow manually with a version.
+Every branch push also builds a debug APK and stores it as a workflow artifact.
+To publish a signed release, push a `vMAJOR.MINOR.PATCH` tag or run the workflow
+manually with a version.
 The app checks the latest release, downloads a newer APK, and opens Android's
 system installer. Android always requires user confirmation to install a
 sideloaded update; the user must also allow installs from this app once in system
