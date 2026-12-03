@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -153,10 +154,24 @@ class SyncService : Service() {
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setContentIntent(pendingIntent)
             .setAutoCancel(true)
-            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
             .build()
         val id = (event.optString("sessionId").hashCode() and 0x7fffffff).coerceAtLeast(1)
         getSystemService(NotificationManager::class.java).notify(id, notification)
+        wakeScreenForAlert()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun wakeScreenForAlert() {
+        val powerManager = getSystemService(PowerManager::class.java)
+        if (powerManager.isInteractive) return
+        powerManager.newWakeLock(
+            PowerManager.SCREEN_DIM_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP or PowerManager.ON_AFTER_RELEASE,
+            "$packageName:session-alert",
+        ).acquire(3_000L)
     }
 
     private fun serviceNotification(): Notification {
@@ -183,15 +198,19 @@ class SyncService : Service() {
         manager.createNotificationChannel(
             NotificationChannel(SERVICE_CHANNEL, "Desktop connection", NotificationManager.IMPORTANCE_LOW),
         )
-        manager.createNotificationChannel(
-            NotificationChannel(ALERT_CHANNEL, "Session updates", NotificationManager.IMPORTANCE_DEFAULT),
-        )
+        val updates = NotificationChannel(ALERT_CHANNEL, "Session updates", NotificationManager.IMPORTANCE_HIGH).apply {
+            description = "Alerts when a desktop session finishes"
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            enableVibration(true)
+            vibrationPattern = longArrayOf(0, 250, 120, 250)
+        }
+        manager.createNotificationChannel(updates)
     }
 
     companion object {
         const val ACTION_STOP = "com.huga55.opencodepulse.STOP_SYNC"
         private const val SERVICE_CHANNEL = "desktop_connection"
-        private const val ALERT_CHANNEL = "session_updates"
+        private const val ALERT_CHANNEL = "session_updates_v2"
         private const val SERVICE_NOTIFICATION_ID = 101
     }
 }

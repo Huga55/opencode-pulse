@@ -135,6 +135,11 @@ fun OpenCodePulseApp(
         }
         if (!paired) sessionSelection = null
     }
+    LaunchedEffect(sessionSelection) {
+        sessionSelection?.let { (project, session) ->
+            SyncRepository.setVisibleSession(project, session)
+        } ?: SyncRepository.clearVisibleSession()
+    }
 
     Box(
         Modifier.fillMaxSize().background(Color(0xFF0D0F12)),
@@ -477,7 +482,11 @@ private fun HomeScreen(
                         }
                     } else {
                         items(project.sessions, key = { "${project.name}-${it.id}" }) { session ->
-                            SessionCard(project, session) { onOpenSession(project.name, session.id) }
+                            SessionCard(
+                                project,
+                                session,
+                                unread = SyncRepository.sessionKey(project.name, session.id) in state.unreadSessionKeys,
+                            ) { onOpenSession(project.name, session.id) }
                         }
                     }
                 }
@@ -496,7 +505,7 @@ private fun HomeScreen(
 }
 
 @Composable
-private fun SessionCard(project: SyncProject, session: SyncSession, onClick: () -> Unit) {
+private fun SessionCard(project: SyncProject, session: SyncSession, unread: Boolean, onClick: () -> Unit) {
     val lastAssistant = session.messages.lastOrNull { it.role == "assistant" }
     val statusColor = when (lastAssistant?.status) {
         "running" -> Color(0xFF9BB5E8)
@@ -507,6 +516,7 @@ private fun SessionCard(project: SyncProject, session: SyncSession, onClick: () 
     Card(
         onClick = onClick,
         modifier = Modifier.fillMaxWidth(),
+        border = if (unread) androidx.compose.foundation.BorderStroke(1.dp, PulseAccent.copy(alpha = 0.7f)) else null,
         colors = CardDefaults.cardColors(containerColor = PulsePanel),
         shape = RoundedCornerShape(11.dp),
     ) {
@@ -515,6 +525,18 @@ private fun SessionCard(project: SyncProject, session: SyncSession, onClick: () 
                 Icon(Icons.Filled.PhoneAndroid, null, tint = statusColor, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(9.dp))
                 Text(session.title, Modifier.weight(1f), color = Color(0xFFE3E5E9), fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (unread) {
+                    Surface(color = PulseAccent, shape = RoundedCornerShape(8.dp)) {
+                        Text(
+                            localized("NEW", "НОВОЕ"),
+                            Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                            color = Color(0xFF171B12),
+                            fontSize = 7.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                    Spacer(Modifier.width(6.dp))
+                }
                 StatusPill(lastAssistant?.status)
             }
             Spacer(Modifier.height(7.dp))

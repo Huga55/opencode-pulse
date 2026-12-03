@@ -1,5 +1,7 @@
 package com.huga55.opencodepulse
 
+import android.content.Context
+import android.content.SharedPreferences
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONArray
@@ -37,13 +39,50 @@ data class CompanionState(
     val connected: Boolean = false,
     val pairingRevoked: Boolean = false,
     val projects: List<SyncProject> = emptyList(),
+    val unreadSessionKeys: Set<String> = emptySet(),
     val message: String? = null,
     val updateMessage: String? = null,
 )
 
 object SyncRepository {
     private val mutableState = MutableStateFlow(CompanionState())
+    private val trackingLock = Any()
+    private val lastSeenAt = mutableMapOf<String, Long>()
+    private var preferences: SharedPreferences? = null
+    private var visibleSessionKey: String? = null
     val state: StateFlow<CompanionState> = mutableState
+
+    fun initialize(context: Context) {
+        synchronized(trackingLock) {
+            if (preferences != null) return
+            preferences = context.applicationContext.getSharedPreferences(READ_STATE_PREFS, Context.MODE_PRIVATE)
+            preferences?.all?.forEach { (key, value) ->
+                if (key.startsWith(READ_STATE_PREFIX) && value is Long) {
+                    lastSeenAt[key.removePrefix(READ_STATE_PREFIX)] = value
+                }
+            }
+        }
+    }
+
+    fun sessionKey(projectName: String, sessionId: String): String = "$projectName|$sessionId"
+
+    fun setVisibleSession(projectName: String, sessionId: String) {
+        synchronized(trackingLock) {
+            val key = sessionKey(projectName, sessionId)
+            visibleSessionKey = key
+            findSession(mutableState.value.projects, projectName, sessionId)?.let {
+                markSeenLocked(key, it.updatedAt)
+            }
+            mutableState.value = mutableState.value.copy(unreadSessionKeys = updateUnreadLocked(mutableState.value.projects))
+        }
+    }
+
+    fun clearVisibleSession() {
+        synchronized(trackingLock) {
+            visibleSessionKey = null
+            mutableState.value = mutableState.value.copy(unreadSessionKeys = updateUnreadLocked(mutableState.value.projects))
+        }
+    }
 
     fun setConnected(connected: Boolean, message: String? = null) {
         mutableState.value = mutableState.value.copy(connected = connected, message = message)
@@ -72,11 +111,15 @@ object SyncRepository {
             return null
         }
         when (data.optString("type")) {
-            "snapshot" -> mutableState.value = mutableState.value.copy(
-                projects = parseProjects(data.optJSONArray("projects")),
-                connected = true,
-                message = null,
-            )
+            "snapshot" -> synchronized(trackingLock) {
+                val projects = sortProjects(parseProjects(data.optJSONArray("projects")))
+                mutableState.value = mutableState.value.copy(
+                    projects = projects,
+                    unreadSessionKeys = updateUnreadLocked(projects),
+                    connected = true,
+                    message = null,
+                )
+            }
             "event" -> applyEvent(data)
         }
         return data
@@ -86,40 +129,51 @@ object SyncRepository {
         val projectName = event.optString("projectName")
         val sessionId = event.optString("sessionId")
         if (projectName.isBlank() || sessionId.isBlank()) return
-        val current = mutableState.value
-        val projects = current.projects.map { project ->
-            if (project.name != projectName) project else project.copy(
-                sessions = project.sessions.map { session ->
-                    if (session.id != sessionId) session else {
-                        val messages = session.messages.toMutableList()
-                        var index = messages.lastIndex
-                        if (index < 0 || messages[index].role != "assistant") {
-                            messages += ChatMessage("assistant", "", "running", null, emptyList())
-                            index = messages.lastIndex
+        synchronized(trackingLock) {
+            val current = mutableState.value
+            val projects = sortProjects(current.projects.map { project ->
+                if (project.name != projectName) project else project.copy(
+                    sessions = project.sessions.map { session ->
+                        if (session.id != sessionId) session else {
+                            val messages = session.messages.toMutableList()
+                            var index = messages.lastIndex
+                            if (index < 0 || messages[index].role != "assistant") {
+                                messages += ChatMessage("assistant", "", "running", null, emptyList())
+                                index = messages.lastIndex
+                            }
+                            val previous = messages[index]
+                            val activities = previous.activities.toMutableList()
+                            event.optJSONObject("activity")?.let { raw ->
+                                val activity = parseActivity(raw)
+                                val activityIndex = activities.indexOfFirst { it.id == activity.id }
+                                if (activityIndex < 0) activities += activity else activities[activityIndex] = activity
+                            }
+                            val status = event.optString("status").takeIf { it.isNotBlank() } ?: previous.status
+                            val updatedAt = System.currentTimeMillis()
+                            messages[index] = previous.copy(
+                                content = previous.content + event.optString("text", ""),
+                                status = status,
+                                progress = event.optString("progress").takeIf { it.isNotBlank() } ?: previous.progress,
+                                activities = activities,
+                            )
+                            val key = sessionKey(projectName, sessionId)
+                            if (key == visibleSessionKey && isUnreadResponse(messages[index])) {
+                                markSeenLocked(key, updatedAt)
+                            }
+                            session.copy(
+                                title = event.optString("sessionTitle").takeIf { it.isNotBlank() } ?: session.title,
+                                updatedAt = updatedAt,
+                                messages = messages,
+                            )
                         }
-                        val previous = messages[index]
-                        val activities = previous.activities.toMutableList()
-                        event.optJSONObject("activity")?.let { raw ->
-                            val activity = parseActivity(raw)
-                            val activityIndex = activities.indexOfFirst { it.id == activity.id }
-                            if (activityIndex < 0) activities += activity else activities[activityIndex] = activity
-                        }
-                        messages[index] = previous.copy(
-                            content = previous.content + event.optString("text", ""),
-                            status = event.optString("status").takeIf { it.isNotBlank() } ?: previous.status,
-                            progress = event.optString("progress").takeIf { it.isNotBlank() } ?: previous.progress,
-                            activities = activities,
-                        )
-                        session.copy(
-                            title = event.optString("sessionTitle").takeIf { it.isNotBlank() } ?: session.title,
-                            updatedAt = System.currentTimeMillis(),
-                            messages = messages,
-                        )
-                    }
-                },
+                    },
+                )
+            })
+            mutableState.value = current.copy(
+                projects = projects,
+                unreadSessionKeys = updateUnreadLocked(projects),
             )
         }
-        mutableState.value = current.copy(projects = projects)
     }
 
     private fun parseProjects(raw: JSONArray?): List<SyncProject> {
@@ -150,6 +204,40 @@ object SyncRepository {
                 )
             }
         }
+    }
+
+    private fun sortProjects(projects: List<SyncProject>): List<SyncProject> =
+        projects
+            .map { it.copy(sessions = it.sessions.sortedByDescending { session -> session.updatedAt }) }
+            .sortedByDescending { project -> project.sessions.firstOrNull()?.updatedAt ?: 0L }
+
+    private fun findSession(projects: List<SyncProject>, projectName: String, sessionId: String): SyncSession? =
+        projects.firstOrNull { it.name == projectName }?.sessions?.firstOrNull { it.id == sessionId }
+
+    private fun updateUnreadLocked(projects: List<SyncProject>): Set<String> = buildSet {
+        for (project in projects) {
+            for (session in project.sessions) {
+                val key = sessionKey(project.name, session.id)
+                if (key == visibleSessionKey) {
+                    markSeenLocked(key, session.updatedAt)
+                } else if (isUnreadResponse(session.messages.lastOrNull { it.role == "assistant" }) &&
+                    session.updatedAt > (lastSeenAt[key] ?: 0L)
+                ) {
+                    add(key)
+                }
+            }
+        }
+    }
+
+    private fun isUnreadResponse(message: ChatMessage?): Boolean =
+        message?.status == "completed" ||
+            message?.status == "error" ||
+            (message?.status == "cancelled" && !message.content.isNullOrBlank())
+
+    private fun markSeenLocked(key: String, updatedAt: Long) {
+        if (updatedAt <= (lastSeenAt[key] ?: Long.MIN_VALUE)) return
+        lastSeenAt[key] = updatedAt
+        preferences?.edit()?.putLong("$READ_STATE_PREFIX$key", updatedAt)?.apply()
     }
 
     private fun parseMessages(raw: JSONArray?): List<ChatMessage> {
@@ -183,4 +271,7 @@ object SyncRepository {
         detail = raw.optString("detail").takeIf { it.isNotBlank() },
         status = raw.optString("status"),
     )
+
+    private const val READ_STATE_PREFS = "session_read_state"
+    private const val READ_STATE_PREFIX = "session:"
 }

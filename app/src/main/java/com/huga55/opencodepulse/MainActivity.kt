@@ -29,6 +29,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        SyncRepository.initialize(this)
         window.statusBarColor = android.graphics.Color.rgb(13, 15, 18)
         window.navigationBarColor = android.graphics.Color.rgb(13, 15, 18)
         setContent {
