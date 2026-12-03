@@ -23,6 +23,8 @@ notifications can arrive while the app is in the background. Android may still
 stop background work under battery or network restrictions; the app reconnects
 when the service is restarted. The desktop must be running and both devices must
 be on the same reachable network.
+On Android 14 and newer, allow full-screen alerts from the prompt on the app's
+home screen if you want session notifications to wake the display.
 
 ## Build locally
 

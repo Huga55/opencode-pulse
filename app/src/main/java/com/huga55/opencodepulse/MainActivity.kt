@@ -1,7 +1,9 @@
 package com.huga55.opencodepulse
 
+import android.app.NotificationManager
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
@@ -26,6 +28,7 @@ class MainActivity : ComponentActivity() {
     private var pairingError by mutableStateOf<String?>(null)
     private var updateFile by mutableStateOf<File?>(null)
     private var updateBusy by mutableStateOf(false)
+    private var fullScreenAlertsAllowed by mutableStateOf(true)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -49,8 +52,10 @@ class MainActivity : ComponentActivity() {
                     pairingError = pairingError,
                     updateBusy = updateBusy,
                     updateFileReady = updateFile != null,
+                    fullScreenAlertsAllowed = fullScreenAlertsAllowed,
                     onPair = ::pairDevice,
                     onDisconnect = ::disconnect,
+                    onEnableFullScreenAlerts = ::enableFullScreenAlerts,
                     onCheckUpdate = ::checkForUpdate,
                     onInstallUpdate = ::installUpdate,
                     onClearPairingError = { pairingError = null },
@@ -68,6 +73,12 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        fullScreenAlertsAllowed = Build.VERSION.SDK_INT < 34 ||
+            getSystemService(NotificationManager::class.java).canUseFullScreenIntent()
     }
 
     private fun loadPairing() {
@@ -154,6 +165,16 @@ class MainActivity : ComponentActivity() {
             return
         }
         AppUpdates.install(this, apk)
+    }
+
+    private fun enableFullScreenAlerts() {
+        if (Build.VERSION.SDK_INT < 34) return
+        startActivity(
+            Intent(
+                Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
+                Uri.parse("package:$packageName"),
+            ),
+        )
     }
 
 }

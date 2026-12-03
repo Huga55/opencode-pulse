@@ -3,6 +3,7 @@ package com.huga55.opencodepulse
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -54,6 +55,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -72,6 +74,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import kotlinx.coroutines.delay
 
 private val PulseAccent = Color(0xFFC7F36B)
 private val PulseMuted = Color(0xFF9097A1)
@@ -86,8 +89,10 @@ fun OpenCodePulseApp(
     pairingError: String?,
     updateBusy: Boolean,
     updateFileReady: Boolean,
+    fullScreenAlertsAllowed: Boolean,
     onPair: (PairingTarget, String) -> Unit,
     onDisconnect: () -> Unit,
+    onEnableFullScreenAlerts: () -> Unit,
     onCheckUpdate: () -> Unit,
     onInstallUpdate: () -> Unit,
     onClearPairingError: () -> Unit,
@@ -117,6 +122,13 @@ fun OpenCodePulseApp(
     var fingerprint by rememberSaveable { mutableStateOf("") }
     var deviceName by rememberSaveable { mutableStateOf(Build.MODEL.ifBlank { "Android phone" }) }
     var showDisconnectPrompt by remember { mutableStateOf(false) }
+
+    BackHandler {
+        when {
+            showDisconnectPrompt -> showDisconnectPrompt = false
+            sessionSelection != null -> sessionSelection = null
+        }
+    }
 
     LaunchedEffect(scannedTarget) {
         scannedTarget?.let { target ->
@@ -190,8 +202,10 @@ fun OpenCodePulseApp(
                 updateMessage = state.updateMessage,
                 updateBusy = updateBusy,
                 updateFileReady = updateFileReady,
+                fullScreenAlertsAllowed = fullScreenAlertsAllowed,
                 onOpenSession = { project, session -> sessionSelection = project to session },
                 onDisconnect = { showDisconnectPrompt = true },
+                onEnableFullScreenAlerts = onEnableFullScreenAlerts,
                 onCheckUpdate = onCheckUpdate,
                 onInstallUpdate = onInstallUpdate,
             )
@@ -391,8 +405,10 @@ private fun HomeScreen(
     updateMessage: String?,
     updateBusy: Boolean,
     updateFileReady: Boolean,
+    fullScreenAlertsAllowed: Boolean,
     onOpenSession: (String, String) -> Unit,
     onDisconnect: () -> Unit,
+    onEnableFullScreenAlerts: () -> Unit,
     onCheckUpdate: () -> Unit,
     onInstallUpdate: () -> Unit,
 ) {
@@ -421,6 +437,28 @@ private fun HomeScreen(
             }
         }
         HorizontalDivider(color = PulseLine)
+        if (!fullScreenAlertsAllowed) {
+            Card(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF251C19)),
+                shape = RoundedCornerShape(10.dp),
+            ) {
+                Column(Modifier.fillMaxWidth().padding(13.dp)) {
+                    Text(
+                        localized(
+                            "Allow full-screen alerts so session updates can wake the display.",
+                            "Разрешите полноэкранные уведомления, чтобы экран загорался при обновлениях сессий.",
+                        ),
+                        color = Color(0xFFE7B0A8),
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                    )
+                    TextButton(onClick = onEnableFullScreenAlerts) {
+                        Text(localized("Enable screen wake", "Разрешить включение экрана"), color = PulseAccent)
+                    }
+                }
+            }
+        }
         if (!state.connected) {
             Card(
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
@@ -606,6 +644,23 @@ private fun SessionScreen(
 private fun MessageBubble(message: ChatMessage) {
     val isUser = message.role == "user"
     var showLogs by remember(message) { mutableStateOf(false) }
+    val elapsedMs by produceState(
+        initialValue = message.durationMs
+            ?: message.startedAt?.let { (System.currentTimeMillis() - it).coerceAtLeast(0) },
+        key1 = message.startedAt,
+        key2 = message.durationMs,
+        key3 = message.status,
+    ) {
+        val startedAt = message.startedAt ?: return@produceState
+        if (message.durationMs != null) {
+            value = message.durationMs
+            return@produceState
+        }
+        while (message.status == "running") {
+            value = (System.currentTimeMillis() - startedAt).coerceAtLeast(0)
+            delay(1_000)
+        }
+    }
     Column(
         Modifier.fillMaxWidth(),
         horizontalAlignment = if (isUser) Alignment.End else Alignment.Start,
@@ -634,6 +689,16 @@ private fun MessageBubble(message: ChatMessage) {
                     Spacer(Modifier.height(7.dp))
                     StatusPill(message.status)
                 }
+                if (!isUser) elapsedMs?.let { duration ->
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        localized("Agent time", "Время агента") +
+                            " · " +
+                            formatDuration(duration, LocalConfiguration.current.locales[0].language == "ru"),
+                        color = PulseMuted,
+                        fontSize = 9.sp,
+                    )
+                }
                 if (!isUser && message.activities.isNotEmpty()) {
                     Spacer(Modifier.height(9.dp))
                     TextButton(onClick = { showLogs = !showLogs }, modifier = Modifier.height(32.dp)) {
@@ -657,6 +722,18 @@ private fun MessageBubble(message: ChatMessage) {
                 }
             }
         }
+    }
+}
+
+private fun formatDuration(durationMs: Long, isRussian: Boolean): String {
+    val totalSeconds = (durationMs / 1_000).coerceAtLeast(0)
+    val hours = totalSeconds / 3_600
+    val minutes = (totalSeconds % 3_600) / 60
+    val seconds = totalSeconds % 60
+    return when {
+        hours > 0 -> if (isRussian) "${hours} ч ${minutes} мин" else "${hours}h ${minutes}m"
+        minutes > 0 -> if (isRussian) "${minutes} мин ${seconds} с" else "${minutes}m ${seconds}s"
+        else -> if (isRussian) "${seconds} с" else "${seconds}s"
     }
 }
 

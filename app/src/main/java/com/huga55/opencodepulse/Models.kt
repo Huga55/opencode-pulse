@@ -20,6 +20,8 @@ data class ChatMessage(
     val status: String?,
     val progress: String?,
     val activities: List<ChatActivity>,
+    val startedAt: Long? = null,
+    val durationMs: Long? = null,
 )
 
 data class SyncSession(
@@ -155,6 +157,9 @@ object SyncRepository {
                                 status = status,
                                 progress = event.optString("progress").takeIf { it.isNotBlank() } ?: previous.progress,
                                 activities = activities,
+                                durationMs = event.optLong("durationMs").takeIf {
+                                    event.has("durationMs") && !event.isNull("durationMs") && it >= 0
+                                } ?: previous.durationMs,
                             )
                             val key = sessionKey(projectName, sessionId)
                             if (key == visibleSessionKey && isUnreadResponse(messages[index])) {
@@ -259,6 +264,12 @@ object SyncRepository {
                         status = message.optString("status").takeIf { it.isNotBlank() },
                         progress = message.optString("progress").takeIf { it.isNotBlank() },
                         activities = activities,
+                        startedAt = message.optLong("startedAt").takeIf {
+                            message.has("startedAt") && !message.isNull("startedAt") && it > 0
+                        },
+                        durationMs = message.optLong("durationMs").takeIf {
+                            message.has("durationMs") && !message.isNull("durationMs") && it >= 0
+                        },
                     ),
                 )
             }
