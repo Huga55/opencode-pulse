@@ -1,0 +1,197 @@
+package com.huga55.opencodepulse
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import androidx.core.app.NotificationCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import org.json.JSONObject
+import java.util.concurrent.TimeUnit
+
+class SyncService : Service() {
+    private val handler = Handler(Looper.getMainLooper())
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var webSocket: WebSocket? = null
+    private var reconnectDelaySeconds = 2L
+    private var stopping = false
+    private val reconnectTask = Runnable { connect() }
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannels()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopping = true
+            handler.removeCallbacks(reconnectTask)
+            webSocket?.close(1000, "Disconnected by user")
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        stopping = false
+        val notification = serviceNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                SERVICE_NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+            )
+        } else {
+            startForeground(SERVICE_NOTIFICATION_ID, notification)
+        }
+        connect()
+        return START_STICKY
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        stopping = true
+        handler.removeCallbacks(reconnectTask)
+        webSocket?.cancel()
+        SyncRepository.setConnected(false)
+        super.onDestroy()
+    }
+
+    private fun connect() {
+        if (stopping) return
+        val credentials = try {
+            SecureStorage.load(this)
+        } catch (error: Exception) {
+            SyncRepository.setConnected(false, error.message ?: "Could not read the saved device pairing.")
+            stopSelf()
+            return
+        }
+        if (credentials == null) {
+            SyncRepository.setConnected(false)
+            stopSelf()
+            return
+        }
+        SyncRepository.setConnected(false, "Connecting to desktop…")
+        val client = PairingClient.pinnedClient(credentials.fingerprint).newBuilder()
+            .pingInterval(25, TimeUnit.SECONDS)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .build()
+        val request = Request.Builder()
+            .url("wss://${credentials.host}:${credentials.port}/sync")
+            .header("Authorization", "Bearer ${credentials.token}")
+            .build()
+        webSocket = client.newWebSocket(request, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                reconnectDelaySeconds = 2
+                SyncRepository.setConnected(true)
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                val data = SyncRepository.accept(text) ?: return
+                if (data.optString("type") == "event") postSessionNotification(data)
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (code == 4001) {
+                    stopping = true
+                    SyncRepository.setPairingRevoked()
+                    stopSelf()
+                    return
+                }
+                connectionLost(reason)
+            }
+
+            override fun onFailure(webSocket: WebSocket, error: Throwable, response: Response?) {
+                if (response?.code == 401) {
+                    stopping = true
+                    SyncRepository.setPairingRevoked()
+                    stopSelf()
+                    return
+                }
+                connectionLost(error.message ?: "Desktop connection lost.")
+            }
+        })
+    }
+
+    private fun connectionLost(message: String) {
+        SyncRepository.setConnected(false, message)
+        if (stopping) return
+        handler.removeCallbacks(reconnectTask)
+        handler.postDelayed(reconnectTask, reconnectDelaySeconds * 1000)
+        reconnectDelaySeconds = (reconnectDelaySeconds * 2).coerceAtMost(60)
+    }
+
+    private fun postSessionNotification(event: JSONObject) {
+        val status = event.optString("status")
+        if (status != "completed" && status != "error") return
+        val projectName = event.optString("projectName", "OpenCode")
+        val sessionName = event.optString("sessionTitle", "Session")
+        val body = if (status == "completed") "Response received" else "The session ended with an error"
+        val pendingIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notification = NotificationCompat.Builder(this, ALERT_CHANNEL)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle("$projectName · $sessionName")
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setContentIntent(pendingIntent)
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .build()
+        val id = (event.optString("sessionId").hashCode() and 0x7fffffff).coerceAtLeast(1)
+        getSystemService(NotificationManager::class.java).notify(id, notification)
+    }
+
+    private fun serviceNotification(): Notification {
+        val pendingIntent = PendingIntent.getActivity(
+            this,
+            1,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        return NotificationCompat.Builder(this, SERVICE_CHANNEL)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle("OpenCode Pulse")
+            .setContentText("Listening for desktop session updates")
+            .setContentIntent(pendingIntent)
+            .setOngoing(true)
+            .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .build()
+    }
+
+    private fun createNotificationChannels() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(
+            NotificationChannel(SERVICE_CHANNEL, "Desktop connection", NotificationManager.IMPORTANCE_LOW),
+        )
+        manager.createNotificationChannel(
+            NotificationChannel(ALERT_CHANNEL, "Session updates", NotificationManager.IMPORTANCE_DEFAULT),
+        )
+    }
+
+    companion object {
+        const val ACTION_STOP = "com.huga55.opencodepulse.STOP_SYNC"
+        private const val SERVICE_CHANNEL = "desktop_connection"
+        private const val ALERT_CHANNEL = "session_updates"
+        private const val SERVICE_NOTIFICATION_ID = 101
+    }
+}

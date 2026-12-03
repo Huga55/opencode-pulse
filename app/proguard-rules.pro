@@ -1,0 +1,2 @@
+-keep class okhttp3.** { *; }
+-dontwarn org.conscrypt.**

@@ -1,0 +1,186 @@
+package com.huga55.opencodepulse
+
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import org.json.JSONArray
+import org.json.JSONObject
+
+data class ChatActivity(
+    val id: String,
+    val title: String,
+    val detail: String?,
+    val status: String,
+)
+
+data class ChatMessage(
+    val role: String,
+    val content: String,
+    val status: String?,
+    val progress: String?,
+    val activities: List<ChatActivity>,
+)
+
+data class SyncSession(
+    val id: String,
+    val title: String,
+    val updatedAt: Long,
+    val messages: List<ChatMessage>,
+)
+
+data class SyncProject(
+    val name: String,
+    val activeSessionId: String,
+    val sessions: List<SyncSession>,
+)
+
+data class CompanionState(
+    val connected: Boolean = false,
+    val pairingRevoked: Boolean = false,
+    val projects: List<SyncProject> = emptyList(),
+    val message: String? = null,
+    val updateMessage: String? = null,
+)
+
+object SyncRepository {
+    private val mutableState = MutableStateFlow(CompanionState())
+    val state: StateFlow<CompanionState> = mutableState
+
+    fun setConnected(connected: Boolean, message: String? = null) {
+        mutableState.value = mutableState.value.copy(connected = connected, message = message)
+    }
+
+    fun setPairingRevoked() {
+        mutableState.value = mutableState.value.copy(
+            connected = false,
+            pairingRevoked = true,
+            message = "Desktop access was revoked. Pair this phone again to reconnect.",
+        )
+    }
+
+    fun clearPairingRevoked() {
+        mutableState.value = mutableState.value.copy(pairingRevoked = false)
+    }
+
+    fun setUpdateMessage(message: String?) {
+        mutableState.value = mutableState.value.copy(updateMessage = message)
+    }
+
+    fun accept(payload: String): JSONObject? {
+        val data = try {
+            JSONObject(payload)
+        } catch (_: Exception) {
+            return null
+        }
+        when (data.optString("type")) {
+            "snapshot" -> mutableState.value = mutableState.value.copy(
+                projects = parseProjects(data.optJSONArray("projects")),
+                connected = true,
+                message = null,
+            )
+            "event" -> applyEvent(data)
+        }
+        return data
+    }
+
+    private fun applyEvent(event: JSONObject) {
+        val projectName = event.optString("projectName")
+        val sessionId = event.optString("sessionId")
+        if (projectName.isBlank() || sessionId.isBlank()) return
+        val current = mutableState.value
+        val projects = current.projects.map { project ->
+            if (project.name != projectName) project else project.copy(
+                sessions = project.sessions.map { session ->
+                    if (session.id != sessionId) session else {
+                        val messages = session.messages.toMutableList()
+                        var index = messages.lastIndex
+                        if (index < 0 || messages[index].role != "assistant") {
+                            messages += ChatMessage("assistant", "", "running", null, emptyList())
+                            index = messages.lastIndex
+                        }
+                        val previous = messages[index]
+                        val activities = previous.activities.toMutableList()
+                        event.optJSONObject("activity")?.let { raw ->
+                            val activity = parseActivity(raw)
+                            val activityIndex = activities.indexOfFirst { it.id == activity.id }
+                            if (activityIndex < 0) activities += activity else activities[activityIndex] = activity
+                        }
+                        messages[index] = previous.copy(
+                            content = previous.content + event.optString("text", ""),
+                            status = event.optString("status").takeIf { it.isNotBlank() } ?: previous.status,
+                            progress = event.optString("progress").takeIf { it.isNotBlank() } ?: previous.progress,
+                            activities = activities,
+                        )
+                        session.copy(
+                            title = event.optString("sessionTitle").takeIf { it.isNotBlank() } ?: session.title,
+                            updatedAt = System.currentTimeMillis(),
+                            messages = messages,
+                        )
+                    }
+                },
+            )
+        }
+        mutableState.value = current.copy(projects = projects)
+    }
+
+    private fun parseProjects(raw: JSONArray?): List<SyncProject> {
+        if (raw == null) return emptyList()
+        return buildList {
+            for (projectIndex in 0 until raw.length()) {
+                val project = raw.optJSONObject(projectIndex) ?: continue
+                val sessionsJson = project.optJSONArray("sessions") ?: JSONArray()
+                val sessions = buildList {
+                    for (sessionIndex in 0 until sessionsJson.length()) {
+                        val session = sessionsJson.optJSONObject(sessionIndex) ?: continue
+                        add(
+                            SyncSession(
+                                id = session.optString("id"),
+                                title = session.optString("title", "Session"),
+                                updatedAt = session.optLong("updatedAt"),
+                                messages = parseMessages(session.optJSONArray("messages")),
+                            ),
+                        )
+                    }
+                }
+                add(
+                    SyncProject(
+                        name = project.optString("name"),
+                        activeSessionId = project.optString("activeSessionId"),
+                        sessions = sessions.sortedByDescending { it.updatedAt },
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun parseMessages(raw: JSONArray?): List<ChatMessage> {
+        if (raw == null) return emptyList()
+        return buildList {
+            for (index in 0 until raw.length()) {
+                val message = raw.optJSONObject(index) ?: continue
+                val activitiesJson = message.optJSONArray("activities") ?: JSONArray()
+                val activities = buildList {
+                    for (activityIndex in 0 until activitiesJson.length()) {
+                        val activity = activitiesJson.optJSONObject(activityIndex) ?: continue
+                        add(parseActivity(activity))
+                    }
+                }
+                add(
+                    ChatMessage(
+                        role = message.optString("role"),
+                        content = message.optString("content"),
+                        status = message.optString("status").takeIf { it.isNotBlank() },
+                        progress = message.optString("progress").takeIf { it.isNotBlank() },
+                        activities = activities,
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun parseActivity(raw: JSONObject) = ChatActivity(
+        id = raw.optString("id"),
+        title = raw.optString("title"),
+        detail = raw.optString("detail").takeIf { it.isNotBlank() },
+        status = raw.optString("status"),
+    )
+}

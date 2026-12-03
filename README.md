@@ -1,0 +1,63 @@
+# OpenCode Pulse
+
+Android companion for OpenCode Manager. The app is read-only: it shows projects,
+session history, assistant activity logs, and notifies you when a response ends.
+It does not send prompts or list project files.
+
+## Pairing
+
+1. Put the phone and desktop on the same trusted Wi-Fi network.
+2. In OpenCode Manager, open **Mobile sync** and choose **Start sharing**.
+3. Scan the QR code, or enter the desktop address, temporary code, and certificate
+   fingerprint in OpenCode Pulse.
+4. The one-time pairing code expires after 60 seconds. The desktop can stop all
+   connections or revoke an individual paired phone.
+
+The desktop accepts pairing only while sharing is enabled. Pairing uses HTTPS and
+the QR/manual fingerprint pins the desktop's self-signed TLS certificate. After
+pairing, the app stores its device credential encrypted with Android Keystore.
+The WebSocket protocol has no prompt, file, or other write operation.
+
+Android keeps a foreground connection while paired so session-completion
+notifications can arrive while the app is in the background. Android may still
+stop background work under battery or network restrictions; the app reconnects
+when the service is restarted. The desktop must be running and both devices must
+be on the same reachable network.
+
+## Build locally
+
+Install JDK 17 and Android SDK Platform 35, then run:
+
+```powershell
+.\gradlew.bat assembleDebug
+```
+
+The debug APK is written to `app\build\outputs\apk\debug\app-debug.apk`.
+
+## Signed GitHub releases and updates
+
+This project has its own GitHub repository and release stream. Create a signing
+key once and keep it outside source control:
+
+```powershell
+keytool -genkeypair -v -keystore opencode-pulse-release.jks -alias opencode-pulse `
+  -keyalg RSA -keysize 2048 -validity 10000
+```
+
+Add these Actions repository secrets:
+
+- `ANDROID_KEYSTORE_BASE64` — base64-encoded keystore file
+- `ANDROID_KEYSTORE_PASSWORD`
+- `ANDROID_KEY_ALIAS`
+- `ANDROID_KEY_PASSWORD`
+
+The release workflow builds a signed APK and attaches it to a GitHub Release.
+Push a `vMAJOR.MINOR.PATCH` tag, or run the workflow manually with a version.
+The app checks the latest release, downloads a newer APK, and opens Android's
+system installer. Android always requires user confirmation to install a
+sideloaded update; the user must also allow installs from this app once in system
+settings.
+
+The update endpoint defaults to `Huga55/opencode-pulse` in
+`app\build.gradle.kts`. Change it before creating the separate repository if a
+different owner or repository name is chosen.
