@@ -79,7 +79,7 @@ jobs:
           ./gradlew --no-daemon assembleRelease \
             -PVERSION_NAME="$version" \
             -PVERSION_CODE="$GITHUB_RUN_NUMBER" \
-            -PANDROID_KEYSTORE_PATH=app/release-keystore.jks \
+            -PANDROID_KEYSTORE_PATH=release-keystore.jks \
             -PANDROID_KEYSTORE_PASSWORD="$ANDROID_KEYSTORE_PASSWORD" \
             -PANDROID_KEY_ALIAS="$ANDROID_KEY_ALIAS" \
             -PANDROID_KEY_PASSWORD="$ANDROID_KEY_PASSWORD"
