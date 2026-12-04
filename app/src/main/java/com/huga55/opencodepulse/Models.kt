@@ -40,9 +40,12 @@ data class SyncProject(
 data class CompanionState(
     val connected: Boolean = false,
     val pairingRevoked: Boolean = false,
+    val canSendPrompts: Boolean = false,
+    val deviceName: String = "",
     val projects: List<SyncProject> = emptyList(),
     val unreadSessionKeys: Set<String> = emptySet(),
     val message: String? = null,
+    val commandError: String? = null,
     val updateMessage: String? = null,
 )
 
@@ -52,6 +55,7 @@ object SyncRepository {
     private val lastSeenAt = mutableMapOf<String, Long>()
     private var preferences: SharedPreferences? = null
     private var visibleSessionKey: String? = null
+    private var commandSender: ((String) -> Boolean)? = null
     val state: StateFlow<CompanionState> = mutableState
 
     fun initialize(context: Context) {
@@ -90,6 +94,41 @@ object SyncRepository {
         mutableState.value = mutableState.value.copy(connected = connected, message = message)
     }
 
+    fun setCommandSender(sender: ((String) -> Boolean)?) {
+        synchronized(trackingLock) {
+            commandSender = sender
+        }
+    }
+
+    fun sendPrompt(projectName: String, sessionId: String, prompt: String): Boolean {
+        val current = mutableState.value
+        if (!current.connected || !current.canSendPrompts || !prompt.isNotBlank()) return false
+        val payload = JSONObject()
+            .put("type", "prompt")
+            .put("requestId", java.util.UUID.randomUUID().toString())
+            .put("projectName", projectName)
+            .put("sessionId", sessionId)
+            .put("prompt", prompt)
+            .toString()
+        return sendCommand(payload)
+    }
+
+    fun renameDevice(name: String): Boolean {
+        if (!mutableState.value.connected || name.isBlank()) return false
+        val payload = JSONObject()
+            .put("type", "rename-device")
+            .put("requestId", java.util.UUID.randomUUID().toString())
+            .put("name", name.trim())
+            .toString()
+        return sendCommand(payload)
+    }
+
+    private fun sendCommand(payload: String): Boolean = synchronized(trackingLock) {
+        val sender = commandSender ?: return@synchronized false
+        mutableState.value = mutableState.value.copy(commandError = null)
+        sender(payload)
+    }
+
     fun setPairingRevoked() {
         mutableState.value = mutableState.value.copy(
             connected = false,
@@ -115,14 +154,25 @@ object SyncRepository {
         when (data.optString("type")) {
             "snapshot" -> synchronized(trackingLock) {
                 val projects = sortProjects(parseProjects(data.optJSONArray("projects")))
+                val permissions = data.optJSONObject("permissions")
                 mutableState.value = mutableState.value.copy(
                     projects = projects,
                     unreadSessionKeys = updateUnreadLocked(projects),
                     connected = true,
                     message = null,
+                    canSendPrompts = permissions?.optBoolean("canSendPrompts") == true,
+                    deviceName = data.optString("deviceName").takeIf { it.isNotBlank() } ?: mutableState.value.deviceName,
+                    commandError = null,
                 )
             }
             "event" -> applyEvent(data)
+            "command-result" -> {
+                if (!data.optBoolean("ok")) {
+                    mutableState.value = mutableState.value.copy(
+                        commandError = data.optString("error").takeIf { it.isNotBlank() } ?: "The desktop rejected this request.",
+                    )
+                }
+            }
         }
         return data
     }

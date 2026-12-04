@@ -1,8 +1,12 @@
 package com.huga55.opencodepulse
 
+import android.app.Activity
 import android.Manifest
+import android.content.ActivityNotFoundException
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.speech.RecognizerIntent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -26,11 +30,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.QrCodeScanner
@@ -63,7 +70,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -75,6 +84,7 @@ import androidx.core.content.ContextCompat
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.delay
+import java.util.Locale
 
 private val PulseAccent = Color(0xFFC7F36B)
 private val PulseMuted = Color(0xFF9097A1)
@@ -205,6 +215,7 @@ fun OpenCodePulseApp(
                 fullScreenAlertsAllowed = fullScreenAlertsAllowed,
                 onOpenSession = { project, session -> sessionSelection = project to session },
                 onDisconnect = { showDisconnectPrompt = true },
+                onRenameDevice = SyncRepository::renameDevice,
                 onEnableFullScreenAlerts = onEnableFullScreenAlerts,
                 onCheckUpdate = onCheckUpdate,
                 onInstallUpdate = onInstallUpdate,
@@ -220,8 +231,11 @@ fun OpenCodePulseApp(
                         project = project,
                         session = session,
                         connected = state.connected,
+                        canSendPrompts = state.canSendPrompts,
+                        commandError = state.commandError,
                         onBack = { sessionSelection = null },
                         onDisconnect = { showDisconnectPrompt = true },
+                        onSendPrompt = SyncRepository::sendPrompt,
                     )
                 }
             }
@@ -408,10 +422,15 @@ private fun HomeScreen(
     fullScreenAlertsAllowed: Boolean,
     onOpenSession: (String, String) -> Unit,
     onDisconnect: () -> Unit,
+    onRenameDevice: (String) -> Boolean,
     onEnableFullScreenAlerts: () -> Unit,
     onCheckUpdate: () -> Unit,
     onInstallUpdate: () -> Unit,
 ) {
+    var showRenameDialog by rememberSaveable { mutableStateOf(false) }
+    var deviceNameDraft by rememberSaveable(state.deviceName) { mutableStateOf(state.deviceName) }
+    var renameError by remember { mutableStateOf<String?>(null) }
+    val renameSendError = localized("Could not send the new name to the desktop.", "Не удалось передать новое имя на компьютер.")
     Column(Modifier.fillMaxSize().background(Color(0xFF0D0F12))) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp),
@@ -431,12 +450,36 @@ private fun HomeScreen(
                         fontSize = 10.sp,
                     )
                 }
+                TextButton(
+                    onClick = {
+                        deviceNameDraft = state.deviceName
+                        renameError = null
+                        showRenameDialog = true
+                    },
+                    enabled = state.connected,
+                    modifier = Modifier.height(26.dp),
+                ) {
+                    Text(
+                        localized("Device name: {name}", "Имя устройства: {name}").replace("{name}", state.deviceName.ifBlank { localized("Phone", "Телефон") }),
+                        color = PulseMuted,
+                        fontSize = 9.sp,
+                    )
+                }
             }
             IconButton(onClick = onDisconnect) {
                 Icon(Icons.Filled.Close, localized("Disconnect", "Отключиться"), tint = PulseMuted)
             }
         }
         HorizontalDivider(color = PulseLine)
+        (renameError ?: state.commandError)?.let { error ->
+            Card(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF251C19)),
+                shape = RoundedCornerShape(10.dp),
+            ) {
+                Text(error, Modifier.padding(12.dp), color = Color(0xFFE7B0A8), fontSize = 10.sp)
+            }
+        }
         if (!fullScreenAlertsAllowed) {
             Card(
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
@@ -537,8 +580,47 @@ private fun HomeScreen(
         ) {
             Icon(Icons.Filled.Lock, null, tint = PulseMuted, modifier = Modifier.size(13.dp))
             Spacer(Modifier.width(6.dp))
-            Text(localized("Read-only · files and prompts stay on desktop", "Только чтение · файлы и запросы остаются на компьютере"), color = PulseMuted, fontSize = 9.sp)
+            Text(
+                if (state.canSendPrompts) localized("Prompts run on desktop · files stay on computer", "Запросы выполняются на компьютере · файлы остаются там же")
+                else localized("Read-only · files and prompts stay on desktop", "Только чтение · файлы и запросы остаются на компьютере"),
+                color = PulseMuted,
+                fontSize = 9.sp,
+            )
         }
+    }
+    if (showRenameDialog) {
+        AlertDialog(
+            onDismissRequest = { showRenameDialog = false },
+            title = { Text(localized("Rename this device", "Переименовать устройство")) },
+            text = {
+                OutlinedTextField(
+                    value = deviceNameDraft,
+                    onValueChange = { deviceNameDraft = it.take(40) },
+                    label = { Text(localized("Device name", "Имя устройства")) },
+                    singleLine = true,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        if (onRenameDevice(deviceNameDraft.trim())) {
+                            showRenameDialog = false
+                        } else {
+                            renameError = renameSendError
+                        }
+                    },
+                    enabled = deviceNameDraft.isNotBlank(),
+                ) { Text(localized("Save", "Сохранить"), color = PulseAccent) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRenameDialog = false }) {
+                    Text(localized("Cancel", "Отмена"), color = PulseMuted)
+                }
+            },
+            containerColor = PulsePanel,
+            titleContentColor = Color.White,
+            textContentColor = PulseMuted,
+        )
     }
 }
 
@@ -598,10 +680,40 @@ private fun SessionScreen(
     project: SyncProject,
     session: SyncSession,
     connected: Boolean,
+    canSendPrompts: Boolean,
+    commandError: String?,
     onBack: () -> Unit,
     onDisconnect: () -> Unit,
+    onSendPrompt: (String, String, String) -> Boolean,
 ) {
     val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+    var draft by rememberSaveable(project.name, session.id) { mutableStateOf("") }
+    val defaultVoiceLanguage = if (Locale.getDefault().language == "ru") "ru-RU" else "en-US"
+    var voiceLanguage by rememberSaveable(project.name, session.id) { mutableStateOf(defaultVoiceLanguage) }
+    var voiceInputError by remember { mutableStateOf<String?>(null) }
+    val noSpeechRecognizedMessage = localized("No speech was recognized. Try again.", "Не удалось распознать речь. Попробуйте ещё раз.")
+    val speechRecognitionUnavailableMessage = localized(
+        "Speech recognition is not available on this device.",
+        "На этом устройстве недоступно распознавание речи.",
+    )
+    val voiceInputLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val recognizedText = result.data
+                ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                ?.firstOrNull()
+                ?.trim()
+            if (!recognizedText.isNullOrBlank()) {
+                draft = listOf(draft.trimEnd(), recognizedText)
+                    .filter(String::isNotBlank)
+                    .joinToString("\n")
+                    .take(6_000)
+                voiceInputError = null
+            } else {
+                voiceInputError = noSpeechRecognizedMessage
+            }
+        }
+    }
+    val promptRunning = session.messages.lastOrNull()?.let { it.role == "assistant" && it.status == "running" } == true
     LaunchedEffect(session.messages.size) {
         if (session.messages.isNotEmpty()) listState.animateScrollToItem(session.messages.lastIndex)
     }
@@ -632,10 +744,78 @@ private fun SessionScreen(
             items(session.messages) { message -> MessageBubble(message) }
         }
         HorizontalDivider(color = PulseLine)
-        Row(Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.Filled.Lock, null, tint = PulseMuted, modifier = Modifier.size(13.dp))
-            Spacer(Modifier.width(6.dp))
-            Text(localized("View only · send messages on desktop", "Только просмотр · отправляйте запросы с компьютера"), color = PulseMuted, fontSize = 9.sp)
+        if (canSendPrompts) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
+                commandError?.let { Text(it, Modifier.padding(bottom = 5.dp), color = Color(0xFFE7A198), fontSize = 10.sp) }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(localized("Voice input", "Голосовой ввод"), color = PulseMuted, fontSize = 10.sp)
+                    Spacer(Modifier.weight(1f))
+                    TextButton(
+                        onClick = { voiceLanguage = if (voiceLanguage == "ru-RU") "en-US" else "ru-RU" },
+                        enabled = connected,
+                    ) {
+                        Text(
+                            if (voiceLanguage == "ru-RU") "RU" else "EN",
+                            color = if (connected) PulseAccent else PulseMuted,
+                            fontSize = 11.sp,
+                        )
+                    }
+                }
+                voiceInputError?.let {
+                    Text(it, Modifier.padding(bottom = 5.dp), color = Color(0xFFE7A198), fontSize = 10.sp)
+                }
+                Row(verticalAlignment = Alignment.Bottom) {
+                    OutlinedTextField(
+                        value = draft,
+                        onValueChange = { draft = it.take(6_000) },
+                        modifier = Modifier.weight(1f),
+                        placeholder = { Text(localized("Message the desktop agent…", "Написать агенту на компьютере…"), fontSize = 11.sp) },
+                        enabled = connected,
+                        minLines = 1,
+                        maxLines = 4,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    IconButton(
+                        onClick = {
+                            voiceInputError = null
+                            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                                putExtra(RecognizerIntent.EXTRA_LANGUAGE, voiceLanguage)
+                                putExtra(RecognizerIntent.EXTRA_PROMPT, if (voiceLanguage == "ru-RU") "Говорите" else "Speak now")
+                                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                            }
+                            try {
+                                voiceInputLauncher.launch(intent)
+                            } catch (_: ActivityNotFoundException) {
+                                voiceInputError = speechRecognitionUnavailableMessage
+                            }
+                        },
+                        enabled = connected,
+                        modifier = Modifier.size(46.dp),
+                    ) {
+                        Icon(
+                            Icons.Filled.Mic,
+                            localized("Dictate message", "Надиктовать сообщение"),
+                            tint = if (connected) PulseAccent else PulseMuted,
+                        )
+                    }
+                    IconButton(
+                        onClick = {
+                            if (onSendPrompt(project.name, session.id, draft.trim())) draft = ""
+                        },
+                        enabled = connected && draft.isNotBlank() && !promptRunning,
+                        modifier = Modifier.size(46.dp),
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.Send, localized("Send message", "Отправить сообщение"), tint = if (connected && draft.isNotBlank() && !promptRunning) PulseAccent else PulseMuted)
+                    }
+                }
+            }
+        } else {
+            Row(Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Filled.Lock, null, tint = PulseMuted, modifier = Modifier.size(13.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(localized("View only · prompts are disabled for this device", "Только просмотр · отправка запросов этому устройству запрещена"), color = PulseMuted, fontSize = 9.sp)
+            }
         }
     }
 }
@@ -643,7 +823,9 @@ private fun SessionScreen(
 @Composable
 private fun MessageBubble(message: ChatMessage) {
     val isUser = message.role == "user"
+    val clipboard = LocalClipboardManager.current
     var showLogs by remember(message) { mutableStateOf(false) }
+    var copied by remember(message) { mutableStateOf(false) }
     val elapsedMs by produceState(
         initialValue = message.durationMs
             ?: message.startedAt?.let { (System.currentTimeMillis() - it).coerceAtLeast(0) },
@@ -679,6 +861,24 @@ private fun MessageBubble(message: ChatMessage) {
             color = if (isUser) Color(0xFF1E271A) else PulsePanel,
         ) {
             Column(Modifier.padding(12.dp)) {
+                if (!isUser && message.content.isNotBlank() && message.status != "running") {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                        IconButton(
+                            onClick = {
+                                clipboard.setText(AnnotatedString(message.content))
+                                copied = true
+                            },
+                            modifier = Modifier.size(28.dp),
+                        ) {
+                            Icon(
+                                if (copied) Icons.Filled.CheckCircle else Icons.Filled.ContentCopy,
+                                localized("Copy response", "Скопировать ответ"),
+                                tint = if (copied) PulseAccent else PulseMuted,
+                                modifier = Modifier.size(15.dp),
+                            )
+                        }
+                    }
+                }
                 Text(
                     message.content.ifBlank { if (message.status == "running") localized("Working…", "Выполняется…") else "" },
                     color = Color(0xFFE1E4E8),

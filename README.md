@@ -1,8 +1,10 @@
 # OpenCode Pulse
 
-Android companion for OpenCode Manager. The app is read-only: it shows projects,
-session history, assistant activity logs, and notifies you when a response ends.
-It does not send prompts or list project files.
+Android companion for OpenCode Manager. It shows projects, session history,
+assistant activity logs, and notifies you when a response ends. When the desktop
+explicitly enables prompt access for this phone, prompts are run by the desktop.
+Optional Russian/English voice input fills an editable draft and never sends it
+automatically. The app does not list project files.
 
 ## Pairing
 
@@ -16,7 +18,12 @@ It does not send prompts or list project files.
 The desktop accepts pairing only while sharing is enabled. Pairing uses HTTPS and
 the QR/manual fingerprint pins the desktop's self-signed TLS certificate. After
 pairing, the app stores its device credential encrypted with Android Keystore.
-The WebSocket protocol has no prompt, file, or other write operation.
+The WebSocket protocol accepts prompt and device-rename commands. Prompt sending
+is disabled for every new or re-paired phone until enabled individually on the
+desktop after confirmation. The phone uses Android's available speech-recognition
+activity for dictation; language can be switched between Russian and English.
+Recognized speech is inserted into the draft and must be reviewed and sent
+manually. No microphone permission is requested by OpenCode Pulse itself.
 
 Android keeps a foreground connection while paired so session-completion
 notifications can arrive while the app is in the background. Android may still

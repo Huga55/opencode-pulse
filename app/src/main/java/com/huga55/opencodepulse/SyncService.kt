@@ -41,6 +41,7 @@ class SyncService : Service() {
         if (intent?.action == ACTION_STOP) {
             stopping = true
             handler.removeCallbacks(reconnectTask)
+            SyncRepository.setCommandSender(null)
             webSocket?.close(1000, "Disconnected by user")
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -67,6 +68,7 @@ class SyncService : Service() {
         stopping = true
         handler.removeCallbacks(reconnectTask)
         webSocket?.cancel()
+        SyncRepository.setCommandSender(null)
         SyncRepository.setConnected(false)
         super.onDestroy()
     }
@@ -97,6 +99,7 @@ class SyncService : Service() {
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 reconnectDelaySeconds = 2
+                SyncRepository.setCommandSender { webSocket.send(it) }
                 SyncRepository.setConnected(true)
             }
 
@@ -106,6 +109,7 @@ class SyncService : Service() {
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                SyncRepository.setCommandSender(null)
                 if (code == 4001) {
                     stopping = true
                     SyncRepository.setPairingRevoked()
@@ -116,6 +120,7 @@ class SyncService : Service() {
             }
 
             override fun onFailure(webSocket: WebSocket, error: Throwable, response: Response?) {
+                SyncRepository.setCommandSender(null)
                 if (response?.code == 401) {
                     stopping = true
                     SyncRepository.setPairingRevoked()
