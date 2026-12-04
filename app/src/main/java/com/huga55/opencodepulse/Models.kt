@@ -22,6 +22,7 @@ data class ChatMessage(
     val activities: List<ChatActivity>,
     val startedAt: Long? = null,
     val durationMs: Long? = null,
+    val sourceDevice: String? = null,
 )
 
 data class SyncSession(
@@ -320,6 +321,7 @@ object SyncRepository {
                         durationMs = message.optLong("durationMs").takeIf {
                             message.has("durationMs") && !message.isNull("durationMs") && it >= 0
                         },
+                        sourceDevice = message.optString("sourceDevice").takeIf { it.isNotBlank() },
                     ),
                 )
             }

@@ -457,7 +457,6 @@ private fun HomeScreen(
                         showRenameDialog = true
                     },
                     enabled = state.connected,
-                    modifier = Modifier.height(26.dp),
                 ) {
                     Text(
                         localized("Device name: {name}", "Имя устройства: {name}").replace("{name}", state.deviceName.ifBlank { localized("Phone", "Телефон") }),
@@ -848,7 +847,10 @@ private fun MessageBubble(message: ChatMessage) {
         horizontalAlignment = if (isUser) Alignment.End else Alignment.Start,
     ) {
         Text(
-            if (isUser) localized("YOU", "ВЫ") else localized("OPENCODE", "OPENCODE"),
+            if (isUser) {
+                val sender = localized("YOU", "ВЫ")
+                if (message.sourceDevice.isNullOrBlank()) sender else "$sender (${message.sourceDevice})"
+            } else localized("OPENCODE", "OPENCODE"),
             Modifier.padding(horizontal = 5.dp, vertical = 4.dp),
             color = if (isUser) Color(0xFFB5D58B) else Color(0xFF99A8C4),
             fontSize = 8.sp,
