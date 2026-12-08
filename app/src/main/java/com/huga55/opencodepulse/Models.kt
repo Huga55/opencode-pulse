@@ -84,6 +84,7 @@ data class SyncSession(
     val updatedAt: Long,
     val createdAt: Long? = null,
     val seenAt: Long? = null,
+    val historyReady: Boolean = true,
     val status: String? = null,
     val model: String? = null,
     val lastTurn: SyncLastTurn? = null,
@@ -342,7 +343,10 @@ object SyncRepository {
         }
         when (data.optString("type")) {
             "snapshot" -> synchronized(trackingLock) {
-                val projects = sortProjects(parseProjects(data.optJSONArray("projects")))
+                val projects = mergeSnapshotProjects(
+                    mutableState.value.projects,
+                    sortProjects(parseProjects(data.optJSONArray("projects"))),
+                )
                 applySeenMarkers(projects)
                 val permissions = data.optJSONObject("permissions")
                 mutableState.value = mutableState.value.copy(
@@ -539,6 +543,7 @@ object SyncRepository {
                                 seenAt = session.optLong("seenAt").takeIf {
                                     session.has("seenAt") && !session.isNull("seenAt") && it > 0
                                 },
+                                historyReady = if (session.has("historyReady")) session.optBoolean("historyReady", true) else true,
                                 status = session.optString("status").takeIf { it.isNotBlank() },
                                 model = parseModelName(session.optJSONObject("model")),
                                 lastTurn = parseLastTurn(session.optJSONObject("lastTurn")),
@@ -559,6 +564,39 @@ object SyncRepository {
                 )
             }
         }
+    }
+
+    /**
+     * Fast snapshots intentionally omit remote history that is still warming. Never let such a
+     * snapshot erase messages or live state already shown on the phone.
+     */
+    private fun mergeSnapshotProjects(current: List<SyncProject>, incoming: List<SyncProject>): List<SyncProject> {
+        val oldByProject = current.associateBy { it.name }
+        return sortProjects(incoming.map projectLoop@ { project ->
+            val oldProject = oldByProject[project.name] ?: return@projectLoop project
+            val oldBySession = oldProject.sessions.associateBy { it.id }
+            project.copy(sessions = project.sessions.map sessionLoop@ { session ->
+                val old = oldBySession[session.id] ?: return@sessionLoop session
+                if (session.historyReady) {
+                    session.copy(
+                        updatedAt = maxOf(session.updatedAt, old.updatedAt),
+                        seenAt = session.seenAt ?: old.seenAt,
+                        model = session.model ?: old.model,
+                    )
+                } else {
+                    session.copy(
+                        updatedAt = maxOf(session.updatedAt, old.updatedAt),
+                        seenAt = session.seenAt ?: old.seenAt,
+                        status = session.status ?: old.status,
+                        model = session.model ?: old.model,
+                        lastTurn = session.lastTurn ?: old.lastTurn,
+                        pendingQuestions = session.pendingQuestions.ifEmpty { old.pendingQuestions },
+                        pendingPermissions = session.pendingPermissions.ifEmpty { old.pendingPermissions },
+                        messages = session.messages.ifEmpty { old.messages },
+                    )
+                }
+            })
+        })
     }
 
     private fun sortProjects(projects: List<SyncProject>): List<SyncProject> =
