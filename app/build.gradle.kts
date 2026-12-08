@@ -18,7 +18,9 @@ android {
         minSdk = 26
         targetSdk = 34
         versionCode = providers.gradleProperty("VERSION_CODE").orNull?.toIntOrNull() ?: 1
-        versionName = providers.gradleProperty("VERSION_NAME").orNull ?: "0.1.0"
+        versionName = providers.gradleProperty("VERSION_NAME").orNull
+            ?: rootProject.file("version.txt").takeIf { it.exists() }?.readText()?.trim()
+            ?: "0.1.0"
         buildConfigField("String", "GITHUB_REPOSITORY", "\"Huga55/opencode-pulse\"")
     }
 

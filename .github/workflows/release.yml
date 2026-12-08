@@ -71,12 +71,33 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && -n "$INPUT_VERSION" ]]; then
             version="$INPUT_VERSION"
           else
+            file_version=""
+            if [[ -f version.txt ]]; then
+              file_version="$(tr -d '[:space:]' < version.txt)"
+            fi
             latest_tag="$(git tag --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
             if [[ -n "$latest_tag" ]]; then
               IFS=. read -r major minor patch <<< "${latest_tag#v}"
               version="${major}.${minor}.$((patch + 1))"
+              if [[ "$file_version" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+                fmajor="${BASH_REMATCH[1]}"
+                fminor="${BASH_REMATCH[2]}"
+                fpatch="${BASH_REMATCH[3]}"
+                newer=0
+                if (( 10#$fmajor > 10#$major )); then
+                  newer=1
+                elif (( 10#$fmajor == 10#$major && 10#$fminor > 10#$minor )); then
+                  newer=1
+                elif (( 10#$fmajor == 10#$major && 10#$fminor == 10#$minor && 10#$fpatch > 10#$patch )); then
+                  newer=1
+                fi
+                # A committed major/minor bump (e.g. 1.0.0 after 0.1.6) wins over patch+1.
+                if (( newer )); then
+                  version="$file_version"
+                fi
+              fi
             else
-              version="0.1.0"
+              version="${file_version:-0.1.0}"
             fi
           fi
           if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
