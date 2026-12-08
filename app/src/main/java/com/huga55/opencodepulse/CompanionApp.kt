@@ -1,16 +1,14 @@
 package com.huga55.opencodepulse
 
-import android.app.Activity
 import android.Manifest
-import android.content.ActivityNotFoundException
-import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
-import android.speech.RecognizerIntent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,6 +17,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -31,17 +30,28 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.StarBorder
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material3.AlertDialog
@@ -54,18 +64,24 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -73,8 +89,12 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.style.TextOverflow
@@ -84,6 +104,12 @@ import androidx.core.content.ContextCompat
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import org.json.JSONObject
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 private val PulseAccent = Color(0xFFC7F36B)
@@ -100,9 +126,11 @@ fun OpenCodePulseApp(
     updateBusy: Boolean,
     updateFileReady: Boolean,
     fullScreenAlertsAllowed: Boolean,
+    notificationsAllowed: Boolean,
     onPair: (PairingTarget, String) -> Unit,
     onDisconnect: () -> Unit,
     onEnableFullScreenAlerts: () -> Unit,
+    onEnableNotifications: () -> Unit,
     onCheckUpdate: () -> Unit,
     onInstallUpdate: () -> Unit,
     onClearPairingError: () -> Unit,
@@ -213,10 +241,12 @@ fun OpenCodePulseApp(
                 updateBusy = updateBusy,
                 updateFileReady = updateFileReady,
                 fullScreenAlertsAllowed = fullScreenAlertsAllowed,
+                notificationsAllowed = notificationsAllowed,
                 onOpenSession = { project, session -> sessionSelection = project to session },
                 onDisconnect = { showDisconnectPrompt = true },
                 onRenameDevice = SyncRepository::renameDevice,
                 onEnableFullScreenAlerts = onEnableFullScreenAlerts,
+                onEnableNotifications = onEnableNotifications,
                 onCheckUpdate = onCheckUpdate,
                 onInstallUpdate = onInstallUpdate,
             )
@@ -235,7 +265,6 @@ fun OpenCodePulseApp(
                         commandError = state.commandError,
                         onBack = { sessionSelection = null },
                         onDisconnect = { showDisconnectPrompt = true },
-                        onSendPrompt = SyncRepository::sendPrompt,
                     )
                 }
             }
@@ -420,17 +449,28 @@ private fun HomeScreen(
     updateBusy: Boolean,
     updateFileReady: Boolean,
     fullScreenAlertsAllowed: Boolean,
+    notificationsAllowed: Boolean,
     onOpenSession: (String, String) -> Unit,
     onDisconnect: () -> Unit,
     onRenameDevice: (String) -> Boolean,
     onEnableFullScreenAlerts: () -> Unit,
+    onEnableNotifications: () -> Unit,
     onCheckUpdate: () -> Unit,
     onInstallUpdate: () -> Unit,
 ) {
     var showRenameDialog by rememberSaveable { mutableStateOf(false) }
     var deviceNameDraft by rememberSaveable(state.deviceName) { mutableStateOf(state.deviceName) }
     var renameError by remember { mutableStateOf<String?>(null) }
+    var createError by remember { mutableStateOf<String?>(null) }
+    var creatingProject by remember { mutableStateOf<String?>(null) }
+    var pendingDelete by remember { mutableStateOf<Pair<SyncProject, SyncSession>?>(null) }
+    var deleting by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
     val renameSendError = localized("Could not send the new name to the desktop.", "Не удалось передать новое имя на компьютер.")
+    val createSessionError = localized("Could not create a session.", "Не удалось создать сессию.")
+    val createSessionMissingIdError = localized("The desktop created a session, but did not return its id.", "Компьютер создал сессию, но не вернул её идентификатор.")
+    val deleteSessionError = localized("Could not delete the session.", "Не удалось удалить сессию.")
+    val canManage = state.connected && state.canSendPrompts
     Column(Modifier.fillMaxSize().background(Color(0xFF0D0F12))) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp),
@@ -470,13 +510,35 @@ private fun HomeScreen(
             }
         }
         HorizontalDivider(color = PulseLine)
-        (renameError ?: state.commandError)?.let { error ->
+        (renameError ?: createError ?: state.commandError)?.let { error ->
             Card(
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                 colors = CardDefaults.cardColors(containerColor = Color(0xFF251C19)),
                 shape = RoundedCornerShape(10.dp),
             ) {
                 Text(error, Modifier.padding(12.dp), color = Color(0xFFE7B0A8), fontSize = 10.sp)
+            }
+        }
+        if (!notificationsAllowed) {
+            Card(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF251C19)),
+                shape = RoundedCornerShape(10.dp),
+            ) {
+                Column(Modifier.fillMaxWidth().padding(13.dp)) {
+                    Text(
+                        localized(
+                            "Notifications are off. Allow them to get alerts when the agent finishes or asks a question.",
+                            "Уведомления выключены. Разрешите их, чтобы получать оповещения о завершении работы агента и вопросах.",
+                        ),
+                        color = Color(0xFFE7B0A8),
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                    )
+                    TextButton(onClick = onEnableNotifications) {
+                        Text(localized("Enable notifications", "Разрешить уведомления"), color = PulseAccent)
+                    }
+                }
             }
         }
         if (!fullScreenAlertsAllowed) {
@@ -550,15 +612,55 @@ private fun HomeScreen(
             ) {
                 state.projects.forEach { project ->
                     item(key = "project-${project.name}") {
-                        Row(Modifier.padding(start = 4.dp, top = 9.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Row(Modifier.fillMaxWidth().padding(start = 4.dp, top = 9.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Filled.FolderOpen, null, tint = Color(0xFFA8B593), modifier = Modifier.size(15.dp))
                             Spacer(Modifier.width(7.dp))
-                            Text(project.name, color = Color(0xFFB9C1AD), fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                            Column(Modifier.weight(1f)) {
+                                Text(project.name, color = Color(0xFFB9C1AD), fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                                if (project.model.isNotBlank()) {
+                                    Text(project.model, color = PulseMuted, fontSize = 8.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                            if (canManage) {
+                                IconButton(
+                                    onClick = {
+                                        if (creatingProject == null) {
+                                            createError = null
+                                            scope.launch {
+                                                creatingProject = project.name
+                                                val result = SyncRepository.createSession(project.name)
+                                                creatingProject = null
+                                                if (result.ok) {
+                                                    val sessionId = result.data?.optString("id").orEmpty()
+                                                    if (sessionId.isNotBlank()) onOpenSession(project.name, sessionId)
+                                                    else createError = createSessionMissingIdError
+                                                } else {
+                                                    createError = result.error ?: createSessionError
+                                                }
+                                            }
+                                        }
+                                    },
+                                    enabled = creatingProject == null,
+                                    modifier = Modifier.size(34.dp),
+                                ) {
+                                    if (creatingProject == project.name) {
+                                        CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = PulseAccent)
+                                    } else {
+                                        Icon(Icons.Filled.Add, localized("New session", "Новая сессия"), tint = PulseAccent, modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                            }
                         }
                     }
                     if (project.sessions.isEmpty()) {
                         item(key = "empty-${project.name}") {
-                            Text(localized("No sessions yet", "Сессий пока нет"), Modifier.padding(start = 26.dp, bottom = 8.dp), color = PulseMuted, fontSize = 10.sp)
+                            Text(
+                                if (canManage) localized("No sessions yet · tap + to start one", "Сессий пока нет · нажмите +, чтобы создать")
+                                else localized("No sessions yet", "Сессий пока нет"),
+                                Modifier.padding(start = 26.dp, bottom = 8.dp),
+                                color = PulseMuted,
+                                fontSize = 10.sp,
+                            )
                         }
                     } else {
                         items(project.sessions, key = { "${project.name}-${it.id}" }) { session ->
@@ -566,6 +668,8 @@ private fun HomeScreen(
                                 project,
                                 session,
                                 unread = SyncRepository.sessionKey(project.name, session.id) in state.unreadSessionKeys,
+                                canDelete = canManage && !deleting,
+                                onDelete = { pendingDelete = project to session },
                             ) { onOpenSession(project.name, session.id) }
                         }
                     }
@@ -621,12 +725,65 @@ private fun HomeScreen(
             textContentColor = PulseMuted,
         )
     }
+    pendingDelete?.let { (project, session) ->
+        AlertDialog(
+            onDismissRequest = { if (!deleting) pendingDelete = null },
+            title = { Text(localized("Delete this session?", "Удалить эту сессию?")) },
+            text = {
+                Text(
+                    localized(
+                        "“{title}” will be deleted on the desktop together with its OpenCode history. This cannot be undone.",
+                        "«{title}» будет удалена на компьютере вместе с историей OpenCode. Отменить это нельзя.",
+                    ).replace("{title}", session.title),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        if (deleting) return@TextButton
+                        deleting = true
+                        createError = null
+                        scope.launch {
+                            val result = SyncRepository.deleteSession(project.name, session.id)
+                            deleting = false
+                            if (result.ok) {
+                                pendingDelete = null
+                            } else {
+                                createError = result.error ?: deleteSessionError
+                                pendingDelete = null
+                            }
+                        }
+                    },
+                    enabled = !deleting,
+                ) {
+                    if (deleting) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = Color(0xFFE7A198))
+                    else Text(localized("Delete", "Удалить"), color = Color(0xFFE7A198))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }, enabled = !deleting) {
+                    Text(localized("Cancel", "Отмена"), color = PulseMuted)
+                }
+            },
+            containerColor = PulsePanel,
+            titleContentColor = Color.White,
+            textContentColor = PulseMuted,
+        )
+    }
 }
 
 @Composable
-private fun SessionCard(project: SyncProject, session: SyncSession, unread: Boolean, onClick: () -> Unit) {
+private fun SessionCard(
+    project: SyncProject,
+    session: SyncSession,
+    unread: Boolean,
+    canDelete: Boolean,
+    onDelete: () -> Unit,
+    onClick: () -> Unit,
+) {
     val lastAssistant = session.messages.lastOrNull { it.role == "assistant" }
-    val statusColor = when (lastAssistant?.status) {
+    val effectiveStatus = session.status?.let { sessionStatusToMessageStatus(it) } ?: lastAssistant?.status
+    val statusColor = when (effectiveStatus) {
         "running" -> Color(0xFF9BB5E8)
         "error" -> Color(0xFFE7A198)
         "completed" -> PulseAccent
@@ -656,7 +813,17 @@ private fun SessionCard(project: SyncProject, session: SyncSession, unread: Bool
                     }
                     Spacer(Modifier.width(6.dp))
                 }
-                StatusPill(lastAssistant?.status)
+                StatusPill(effectiveStatus)
+                if (canDelete) {
+                    IconButton(onClick = onDelete, modifier = Modifier.size(30.dp)) {
+                        Icon(
+                            Icons.Filled.Delete,
+                            localized("Delete session", "Удалить сессию"),
+                            tint = Color(0xFF8E6B66),
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
             }
             Spacer(Modifier.height(7.dp))
             Text(
@@ -669,7 +836,14 @@ private fun SessionCard(project: SyncProject, session: SyncSession, unread: Bool
                 overflow = TextOverflow.Ellipsis,
             )
             Spacer(Modifier.height(6.dp))
-            Text("${project.name}  ·  ${relativeTime(session.updatedAt)}", color = Color(0xFF6F7782), fontSize = 9.sp)
+            val created = session.createdAt?.takeIf { session.messages.isNotEmpty() }?.let {
+                localized("created {time}", "создана {time}").replace("{time}", formatDateTime(it))
+            }
+            Text(
+                listOfNotNull(project.name, created, relativeTime(session.updatedAt)).joinToString("  ·  "),
+                color = Color(0xFF6F7782),
+                fontSize = 9.sp,
+            )
         }
     }
 }
@@ -683,38 +857,177 @@ private fun SessionScreen(
     commandError: String?,
     onBack: () -> Unit,
     onDisconnect: () -> Unit,
-    onSendPrompt: (String, String, String) -> Boolean,
 ) {
-    val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val isRussian = LocalConfiguration.current.locales[0].language == "ru"
+    val listState = remember(session.id) { androidx.compose.foundation.lazy.LazyListState() }
+    var autoScroll by remember(session.id) { mutableStateOf(true) }
+    var programmaticScroll by remember { mutableStateOf(false) }
+    val atBottom by remember { derivedStateOf { !listState.canScrollForward } }
     var draft by rememberSaveable(project.name, session.id) { mutableStateOf("") }
     val defaultVoiceLanguage = if (Locale.getDefault().language == "ru") "ru-RU" else "en-US"
     var voiceLanguage by rememberSaveable(project.name, session.id) { mutableStateOf(defaultVoiceLanguage) }
     var voiceInputError by remember { mutableStateOf<String?>(null) }
-    val noSpeechRecognizedMessage = localized("No speech was recognized. Try again.", "Не удалось распознать речь. Попробуйте ещё раз.")
-    val speechRecognitionUnavailableMessage = localized(
-        "Speech recognition is not available on this device.",
-        "На этом устройстве недоступно распознавание речи.",
-    )
-    val voiceInputLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        if (result.resultCode == Activity.RESULT_OK) {
-            val recognizedText = result.data
-                ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
-                ?.firstOrNull()
-                ?.trim()
-            if (!recognizedText.isNullOrBlank()) {
-                draft = listOf(draft.trimEnd(), recognizedText)
-                    .filter(String::isNotBlank)
-                    .joinToString("\n")
-                    .take(6_000)
-                voiceInputError = null
+    var voiceActive by remember(project.name, session.id) { mutableStateOf(false) }
+    var voiceBase by remember { mutableStateOf("") }
+    var voiceCommitted by remember { mutableStateOf("") }
+    var voicePartial by remember { mutableStateOf("") }
+    var actionError by remember { mutableStateOf<String?>(null) }
+    var sendBusy by remember { mutableStateOf(false) }
+    var interruptBusy by remember { mutableStateOf(false) }
+    var showModelPicker by remember { mutableStateOf(false) }
+    var models by remember(project.name) { mutableStateOf<List<String>>(emptyList()) }
+    var modelsLoading by remember { mutableStateOf(false) }
+    var modelsError by remember { mutableStateOf<String?>(null) }
+    var modelQuery by remember { mutableStateOf("") }
+    var modelSaving by remember { mutableStateOf(false) }
+    var favoriteModels by remember { mutableStateOf(ModelPreferences.favorites(context)) }
+    var recentModels by remember { mutableStateOf(ModelPreferences.recents(context)) }
+    var questionDrafts by remember(session.id) { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var replyBusyId by remember { mutableStateOf<String?>(null) }
+    var replyError by remember { mutableStateOf<String?>(null) }
+    var replyErrorId by remember { mutableStateOf<String?>(null) }
+    var showRenameDialog by remember { mutableStateOf(false) }
+    var renameDraft by remember { mutableStateOf(session.title) }
+    var renameBusy by remember { mutableStateOf(false) }
+    var renameError by remember { mutableStateOf<String?>(null) }
+    val microphonePermissionError = localized("Microphone permission is required for voice input.", "Для голосового ввода нужен доступ к микрофону.")
+    val modelsLoadError = localized("Could not load models from the desktop.", "Не удалось загрузить модели с компьютера.")
+    val stopAgentError = localized("Could not stop the agent.", "Не удалось остановить агента.")
+    val sendMessageError = localized("Could not send the message.", "Не удалось отправить сообщение.")
+    val changeModelError = localized("Could not change the model.", "Не удалось сменить модель.")
+    val replyErrorText = localized("Could not send the answer to the desktop.", "Не удалось отправить ответ на компьютер.")
+    val renameSessionError = localized("Could not rename the session.", "Не удалось переименовать сессию.")
+    val running = isSessionRunning(session.status) ||
+        session.messages.lastOrNull()?.let { it.role == "assistant" && it.status == "running" } == true
+    val feed = remember(session.messages, isRussian) { buildSessionFeed(session.messages) }
+
+    val voiceTextHandler by rememberUpdatedState { committed: String, partial: String ->
+        if (voiceActive) {
+            voiceCommitted = committed
+            voicePartial = partial
+            draft = appendTranscript(voiceBase, committed, partial).take(6_000)
+        }
+    }
+    val voiceErrorHandler by rememberUpdatedState { message: String ->
+        if (voiceActive) {
+            voiceInputError = message
+            voiceActive = false
+            voiceCommitted = ""
+            voicePartial = ""
+        }
+    }
+    val dictation = remember {
+        VoiceDictation(
+            context = context,
+            onText = { committed, partial -> voiceTextHandler(committed, partial) },
+            onError = { message -> voiceErrorHandler(message) },
+        )
+    }
+    DisposableEffect(Unit) {
+        onDispose { dictation.destroy() }
+    }
+    LaunchedEffect(project.name, session.id) {
+        if (dictation.isListening) {
+            dictation.stop()
+            voiceActive = false
+            voiceCommitted = ""
+            voicePartial = ""
+        }
+    }
+    LaunchedEffect(connected) {
+        if (!connected && voiceActive) {
+            dictation.stop()
+            voiceActive = false
+            voiceCommitted = ""
+            voicePartial = ""
+        }
+    }
+
+    val startVoice: () -> Unit = {
+        voiceInputError = null
+        voiceBase = draft.trimEnd()
+        voiceCommitted = ""
+        voicePartial = ""
+        voiceActive = true
+        dictation.start(voiceLanguage)
+    }
+    val stopVoice: () -> Unit = {
+        val finalText = dictation.stop()
+        voiceActive = false
+        draft = appendTranscript(voiceBase, finalText, "").take(6_000)
+        voiceCommitted = ""
+        voicePartial = ""
+    }
+    val microphonePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) startVoice()
+        else voiceInputError = microphonePermissionError
+    }
+
+    val openModelPicker: () -> Unit = {
+        showModelPicker = true
+        modelQuery = ""
+        modelsError = null
+        models = emptyList()
+        modelsLoading = true
+        scope.launch {
+            val result = SyncRepository.listModels(project.name)
+            modelsLoading = false
+            if (result.ok) {
+                val array = result.data?.optJSONArray("models")
+                models = buildList {
+                    if (array != null) {
+                        for (index in 0 until array.length()) {
+                            val value = array.optString(index)
+                            if (value.isNotBlank()) add(value)
+                        }
+                    }
+                }
             } else {
-                voiceInputError = noSpeechRecognizedMessage
+                modelsError = result.error ?: modelsLoadError
             }
         }
     }
-    val promptRunning = session.messages.lastOrNull()?.let { it.role == "assistant" && it.status == "running" } == true
-    LaunchedEffect(session.messages.size) {
-        if (session.messages.isNotEmpty()) listState.animateScrollToItem(session.messages.lastIndex)
+    val selectModel: (String) -> Unit = { model ->
+        if (!modelSaving) {
+            modelSaving = true
+            modelsError = null
+            scope.launch {
+                val result = SyncRepository.setModel(project.name, model)
+                modelSaving = false
+                if (result.ok) {
+                    recentModels = ModelPreferences.addRecent(context, model)
+                    showModelPicker = false
+                } else {
+                    modelsError = result.error ?: changeModelError
+                }
+            }
+        }
+    }
+    val toggleFavoriteModel: (String) -> Unit = { model ->
+        favoriteModels = ModelPreferences.toggleFavorite(context, model)
+    }
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.isScrollInProgress to !listState.canScrollForward }
+            .collect { (scrolling, bottom) ->
+                if (scrolling && !programmaticScroll) autoScroll = false
+                else if (!scrolling && bottom) autoScroll = true
+            }
+    }
+    val scrollToBottom: suspend () -> Unit = {
+        if (feed.isNotEmpty()) {
+            programmaticScroll = true
+            try {
+                listState.animateScrollToItem(feed.lastIndex)
+            } finally {
+                programmaticScroll = false
+                autoScroll = true
+            }
+        }
+    }
+    LaunchedEffect(feed.size, session.updatedAt, session.pendingQuestions.size, session.pendingPermissions.size) {
+        if (autoScroll) scrollToBottom()
     }
     Column(Modifier.fillMaxSize().background(Color(0xFF0D0F12))) {
         Row(
@@ -724,33 +1037,172 @@ private fun SessionScreen(
             IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, localized("Back", "Назад"), tint = Color.White) }
             Column(Modifier.weight(1f)) {
                 Text(session.title, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(project.name, color = PulseMuted, fontSize = 10.sp)
+                Row(
+                    Modifier.fillMaxWidth().clickable(enabled = canSendPrompts && connected, onClick = openModelPicker),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        listOf(project.name, project.model.ifBlank { localized("Default model", "Модель по умолчанию") }).joinToString(" · "),
+                        Modifier.weight(1f),
+                        color = PulseMuted,
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (canSendPrompts && connected) {
+                        Icon(Icons.Filled.KeyboardArrowDown, localized("Change model", "Сменить модель"), tint = Color(0xFF9EB47A), modifier = Modifier.size(14.dp))
+                    }
+                }
             }
             Box(Modifier.size(7.dp).background(if (connected) PulseAccent else Color(0xFFE0A198), CircleShape))
             Spacer(Modifier.width(8.dp))
+            if (canSendPrompts && connected) {
+                IconButton(onClick = {
+                    renameDraft = session.title
+                    renameError = null
+                    showRenameDialog = true
+                }) { Icon(Icons.Filled.Edit, localized("Rename session", "Переименовать сессию"), tint = PulseMuted, modifier = Modifier.size(18.dp)) }
+            }
             IconButton(onClick = onDisconnect) { Icon(Icons.Filled.Close, null, tint = PulseMuted) }
         }
         HorizontalDivider(color = PulseLine)
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 14.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            if (session.messages.isEmpty()) {
-                item { Text(localized("This session has no messages yet.", "В этой сессии пока нет сообщений."), color = PulseMuted, fontSize = 12.sp) }
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 14.dp, vertical = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (feed.isEmpty() && session.pendingQuestions.isEmpty() && session.pendingPermissions.isEmpty()) {
+                    item { Text(localized("This session has no messages yet.", "В этой сессии пока нет сообщений."), color = PulseMuted, fontSize = 12.sp) }
+                }
+                items(feed, key = { it.key }) { item ->
+                    when (item) {
+                        is SessionFeedItem.Day -> DayHeader(item.label)
+                        is SessionFeedItem.Message -> MessageFeedRow(item.message, item.block)
+                        is SessionFeedItem.Activity -> ActivityGroupRow(item)
+                    }
+                }
+                session.pendingPermissions.forEach { permission ->
+                    item(key = "permission:${permission.id}") {
+                        PendingPermissionCard(
+                            permission = permission,
+                            busy = replyBusyId == permission.id,
+                            error = replyError.takeIf { replyErrorId == permission.id },
+                            onDecision = { decision ->
+                                replyBusyId = permission.id
+                                replyError = null
+                                replyErrorId = null
+                                scope.launch {
+                                    val result = SyncRepository.replyPermission(project.name, session.id, permission.id, decision)
+                                    replyBusyId = null
+                                    if (!result.ok) {
+                                        replyError = result.error ?: replyErrorText
+                                        replyErrorId = permission.id
+                                    }
+                                }
+                            },
+                        )
+                    }
+                }
+                session.pendingQuestions.forEach { question ->
+                    item(key = "question:${question.id}") {
+                        PendingQuestionCard(
+                            question = question,
+                            draft = questionDrafts[question.id].orEmpty(),
+                            busy = replyBusyId == question.id,
+                            error = replyError.takeIf { replyErrorId == question.id },
+                            onDraftChange = { value -> questionDrafts = questionDrafts + (question.id to value.take(4_000)) },
+                            onSubmit = { raw ->
+                                replyBusyId = question.id
+                                replyError = null
+                                replyErrorId = null
+                                scope.launch {
+                                    val result = SyncRepository.replyQuestion(
+                                        project.name,
+                                        session.id,
+                                        question.id,
+                                        buildQuestionAnswer(raw, question.fields),
+                                    )
+                                    replyBusyId = null
+                                    if (result.ok) {
+                                        questionDrafts = questionDrafts - question.id
+                                    } else {
+                                        replyError = result.error ?: replyErrorText
+                                        replyErrorId = question.id
+                                    }
+                                }
+                            },
+                        )
+                    }
+                }
+                session.lastTurn?.takeIf { it.outcome != "failed" }?.let { turn ->
+                    item(key = "turn-summary") {
+                        Text(
+                            localized("Turn {outcome} in {duration}", "Ход {outcome} за {duration}")
+                                .replace("{outcome}", if (turn.outcome == "cancelled") localized("cancelled", "отменён") else localized("completed", "завершён"))
+                                .replace("{duration}", formatDuration(turn.durationMs, isRussian)),
+                            Modifier.padding(top = 4.dp),
+                            color = PulseMuted,
+                            fontSize = 9.sp,
+                        )
+                    }
+                }
             }
-            items(session.messages) { message -> MessageBubble(message) }
+            if (!atBottom && feed.isNotEmpty()) {
+                SmallFloatingActionButton(
+                    onClick = { scope.launch { scrollToBottom() } },
+                    modifier = Modifier.align(Alignment.BottomEnd).padding(14.dp),
+                    containerColor = PulsePanel,
+                    contentColor = PulseAccent,
+                ) {
+                    Icon(Icons.Filled.KeyboardArrowDown, localized("Scroll to bottom", "Прокрутить вниз"))
+                }
+            }
         }
         HorizontalDivider(color = PulseLine)
         if (canSendPrompts) {
             Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
-                commandError?.let { Text(it, Modifier.padding(bottom = 5.dp), color = Color(0xFFE7A198), fontSize = 10.sp) }
+                if (running || sendBusy) {
+                    Row(Modifier.fillMaxWidth().padding(bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(13.dp), strokeWidth = 2.dp, color = Color(0xFF9BB5E8))
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            if (sendBusy) localized("Sending to the desktop…", "Отправка на компьютер…")
+                            else localized("Agent is working…", "Агент работает…"),
+                            Modifier.weight(1f),
+                            color = Color(0xFF9BB5E8),
+                            fontSize = 10.sp,
+                        )
+                        if (running && !interruptBusy) {
+                            TextButton(onClick = {
+                                interruptBusy = true
+                                actionError = null
+                                scope.launch {
+                                    val result = SyncRepository.interrupt(project.name, session.id)
+                                    interruptBusy = false
+                                    if (!result.ok) actionError = result.error ?: stopAgentError
+                                }
+                            }) { Text(localized("Stop", "Остановить"), color = Color(0xFFE7A198), fontSize = 10.sp) }
+                        } else if (interruptBusy) {
+                            Text(localized("Stopping…", "Остановка…"), color = PulseMuted, fontSize = 10.sp)
+                        }
+                    }
+                }
+                (actionError ?: commandError)?.let { Text(it, Modifier.padding(bottom = 5.dp), color = Color(0xFFE7A198), fontSize = 10.sp) }
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(localized("Voice input", "Голосовой ввод"), color = PulseMuted, fontSize = 10.sp)
+                    Text(
+                        if (voiceActive) localized("Listening · tap the mic to stop", "Слушаю · нажмите микрофон, чтобы закончить")
+                        else localized("Voice input", "Голосовой ввод"),
+                        color = if (voiceActive) Color(0xFFE7A198) else PulseMuted,
+                        fontSize = 10.sp,
+                    )
                     Spacer(Modifier.weight(1f))
                     TextButton(
-                        onClick = { voiceLanguage = if (voiceLanguage == "ru-RU") "en-US" else "ru-RU" },
+                        onClick = {
+                            if (voiceActive) stopVoice()
+                            voiceLanguage = if (voiceLanguage == "ru-RU") "en-US" else "ru-RU"
+                        },
                         enabled = connected,
                     ) {
                         Text(
@@ -769,43 +1221,61 @@ private fun SessionScreen(
                         onValueChange = { draft = it.take(6_000) },
                         modifier = Modifier.weight(1f),
                         placeholder = { Text(localized("Message the desktop agent…", "Написать агенту на компьютере…"), fontSize = 11.sp) },
-                        enabled = connected,
+                        enabled = connected && !voiceActive && !sendBusy,
                         minLines = 1,
                         maxLines = 4,
                     )
                     Spacer(Modifier.width(8.dp))
                     IconButton(
                         onClick = {
-                            voiceInputError = null
-                            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                                putExtra(RecognizerIntent.EXTRA_LANGUAGE, voiceLanguage)
-                                putExtra(RecognizerIntent.EXTRA_PROMPT, if (voiceLanguage == "ru-RU") "Говорите" else "Speak now")
-                                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-                            }
-                            try {
-                                voiceInputLauncher.launch(intent)
-                            } catch (_: ActivityNotFoundException) {
-                                voiceInputError = speechRecognitionUnavailableMessage
+                            if (voiceActive) {
+                                stopVoice()
+                            } else if (Build.VERSION.SDK_INT < 23 ||
+                                ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                            ) {
+                                startVoice()
+                            } else {
+                                microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
                             }
                         },
-                        enabled = connected,
+                        enabled = connected && !sendBusy,
                         modifier = Modifier.size(46.dp),
                     ) {
                         Icon(
-                            Icons.Filled.Mic,
-                            localized("Dictate message", "Надиктовать сообщение"),
-                            tint = if (connected) PulseAccent else PulseMuted,
+                            if (voiceActive) Icons.Filled.Stop else Icons.Filled.Mic,
+                            if (voiceActive) localized("Stop dictation", "Закончить диктовку") else localized("Start dictation", "Начать диктовку"),
+                            tint = when {
+                                voiceActive -> Color(0xFFE7A198)
+                                connected -> PulseAccent
+                                else -> PulseMuted
+                            },
                         )
                     }
                     IconButton(
                         onClick = {
-                            if (onSendPrompt(project.name, session.id, draft.trim())) draft = ""
+                            val prompt = draft.trim()
+                            if (prompt.isNotBlank() && !running && !sendBusy) {
+                                actionError = null
+                                sendBusy = true
+                                scope.launch {
+                                    val result = SyncRepository.sendPromptRequest(project.name, session.id, prompt)
+                                    if (result.ok) {
+                                        if (draft.trim() == prompt) draft = ""
+                                    } else {
+                                        actionError = result.error ?: sendMessageError
+                                    }
+                                    sendBusy = false
+                                }
+                            }
                         },
-                        enabled = connected && draft.isNotBlank() && !promptRunning,
+                        enabled = connected && draft.isNotBlank() && !running && !sendBusy,
                         modifier = Modifier.size(46.dp),
                     ) {
-                        Icon(Icons.AutoMirrored.Filled.Send, localized("Send message", "Отправить сообщение"), tint = if (connected && draft.isNotBlank() && !promptRunning) PulseAccent else PulseMuted)
+                        Icon(
+                            Icons.AutoMirrored.Filled.Send,
+                            localized("Send message", "Отправить сообщение"),
+                            tint = if (connected && draft.isNotBlank() && !running && !sendBusy) PulseAccent else PulseMuted,
+                        )
                     }
                 }
             }
@@ -817,14 +1287,628 @@ private fun SessionScreen(
             }
         }
     }
+    if (showModelPicker) {
+        val options = remember(models, project.model) {
+            (listOf(project.model).filter { it.isNotBlank() } + models).distinct()
+        }
+        val filtered = options.filter { model ->
+            modelQuery.isBlank() || model.contains(modelQuery.trim(), ignoreCase = true)
+        }
+        val favoriteOptions = filtered.filter { it in favoriteModels }
+        val recentOptions = filtered.filter { it in recentModels && it !in favoriteModels }
+        val otherOptions = filtered.filter { it !in favoriteModels && it !in recentModels }
+        AlertDialog(
+            onDismissRequest = { if (!modelSaving) showModelPicker = false },
+            title = { Text(localized("Choose a model", "Выбор модели")) },
+            text = {
+                Column(Modifier.fillMaxWidth()) {
+                    OutlinedTextField(
+                        value = modelQuery,
+                        onValueChange = { modelQuery = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        placeholder = { Text(localized("Search models", "Поиск моделей"), fontSize = 11.sp) },
+                        leadingIcon = { Icon(Icons.Filled.Search, null, tint = PulseMuted, modifier = Modifier.size(17.dp)) },
+                        singleLine = true,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    modelsError?.let {
+                        Text(it, Modifier.padding(bottom = 6.dp), color = Color(0xFFE7A198), fontSize = 10.sp)
+                    }
+                    if (modelsLoading) {
+                        Row(Modifier.fillMaxWidth().padding(vertical = 14.dp), horizontalArrangement = Arrangement.Center) {
+                            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = PulseAccent)
+                        }
+                    } else {
+                        LazyColumn(Modifier.fillMaxWidth().heightIn(max = 360.dp)) {
+                            if (filtered.isEmpty()) {
+                                item {
+                                    Text(
+                                        localized("No models found", "Модели не найдены"),
+                                        Modifier.padding(vertical = 10.dp),
+                                        color = PulseMuted,
+                                        fontSize = 11.sp,
+                                    )
+                                }
+                            }
+                            if (favoriteOptions.isNotEmpty()) {
+                                item { ModelSectionLabel(localized("FAVORITES", "ИЗБРАННЫЕ")) }
+                                items(favoriteOptions) { model ->
+                                    ModelOptionRow(
+                                        model = model,
+                                        selected = model == project.model,
+                                        favorite = true,
+                                        enabled = !modelSaving,
+                                        onSelect = { selectModel(model) },
+                                        onToggleFavorite = { toggleFavoriteModel(model) },
+                                    )
+                                }
+                            }
+                            if (recentOptions.isNotEmpty()) {
+                                item { ModelSectionLabel(localized("RECENT", "НЕДАВНИЕ")) }
+                                items(recentOptions) { model ->
+                                    ModelOptionRow(
+                                        model = model,
+                                        selected = model == project.model,
+                                        favorite = false,
+                                        enabled = !modelSaving,
+                                        onSelect = { selectModel(model) },
+                                        onToggleFavorite = { toggleFavoriteModel(model) },
+                                    )
+                                }
+                            }
+                            if (otherOptions.isNotEmpty()) {
+                                if (favoriteOptions.isNotEmpty() || recentOptions.isNotEmpty()) {
+                                    item { ModelSectionLabel(localized("ALL MODELS", "ВСЕ МОДЕЛИ")) }
+                                }
+                                items(otherOptions) { model ->
+                                    ModelOptionRow(
+                                        model = model,
+                                        selected = model == project.model,
+                                        favorite = false,
+                                        enabled = !modelSaving,
+                                        onSelect = { selectModel(model) },
+                                        onToggleFavorite = { toggleFavoriteModel(model) },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { if (!modelSaving) showModelPicker = false }) {
+                    Text(localized("Close", "Закрыть"), color = PulseMuted)
+                }
+            },
+            containerColor = PulsePanel,
+            titleContentColor = Color.White,
+            textContentColor = PulseMuted,
+        )
+    }
+    if (showRenameDialog) {
+        AlertDialog(
+            onDismissRequest = { if (!renameBusy) showRenameDialog = false },
+            title = { Text(localized("Rename session", "Переименовать сессию")) },
+            text = {
+                Column {
+                    OutlinedTextField(
+                        value = renameDraft,
+                        onValueChange = { renameDraft = it.take(120) },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text(localized("Session name", "Название сессии")) },
+                        singleLine = true,
+                    )
+                    renameError?.let {
+                        Text(it, Modifier.padding(top = 6.dp), color = Color(0xFFE7A198), fontSize = 10.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        if (renameBusy) return@TextButton
+                        renameBusy = true
+                        renameError = null
+                        scope.launch {
+                            val result = SyncRepository.renameSession(project.name, session.id, renameDraft.trim())
+                            renameBusy = false
+                            if (result.ok) {
+                                showRenameDialog = false
+                            } else {
+                                renameError = result.error ?: renameSessionError
+                            }
+                        }
+                    },
+                    enabled = !renameBusy && renameDraft.isNotBlank(),
+                ) {
+                    if (renameBusy) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = PulseAccent)
+                    else Text(localized("Save", "Сохранить"), color = PulseAccent)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRenameDialog = false }, enabled = !renameBusy) {
+                    Text(localized("Cancel", "Отмена"), color = PulseMuted)
+                }
+            },
+            containerColor = PulsePanel,
+            titleContentColor = Color.White,
+            textContentColor = PulseMuted,
+        )
+    }
+}
+
+private sealed interface MarkdownBlock {
+    data class Paragraph(val text: String) : MarkdownBlock
+    data class Heading(val level: Int, val text: String) : MarkdownBlock
+    data class Bullet(val text: String) : MarkdownBlock
+    data class Quote(val text: String) : MarkdownBlock
+    data class Code(val language: String?, val text: String) : MarkdownBlock
+}
+
+private fun parseMarkdown(source: String): List<MarkdownBlock> {
+    val lines = source.split('\n')
+    val blocks = mutableListOf<MarkdownBlock>()
+    val numberPrefix = Regex("^\\d+[.)]\\s+")
+    fun isSpecial(line: String): Boolean {
+        val trimmed = line.trim()
+        return trimmed.isEmpty() ||
+            trimmed.startsWith("```") ||
+            trimmed.startsWith("#") ||
+            trimmed.startsWith("- ") ||
+            trimmed.startsWith("* ") ||
+            trimmed.startsWith("+ ") ||
+            trimmed.startsWith(">") ||
+            numberPrefix.containsMatchIn(trimmed)
+    }
+    var index = 0
+    while (index < lines.size) {
+        val line = lines[index]
+        val trimmed = line.trim()
+        if (trimmed.startsWith("```")) {
+            val language = trimmed.removePrefix("```").trim().ifBlank { null }
+            index += 1
+            val code = StringBuilder()
+            while (index < lines.size && !lines[index].trim().startsWith("```")) {
+                if (code.isNotEmpty()) code.append('\n')
+                code.append(lines[index])
+                index += 1
+            }
+            if (index < lines.size) index += 1
+            blocks += MarkdownBlock.Code(language, code.toString())
+            continue
+        }
+        when {
+            trimmed.isEmpty() -> index += 1
+            trimmed.startsWith("#") -> {
+                val level = trimmed.takeWhile { it == '#' }.length.coerceIn(1, 6)
+                blocks += MarkdownBlock.Heading(level, trimmed.drop(level).trim())
+                index += 1
+            }
+            trimmed.startsWith("- ") || trimmed.startsWith("* ") || trimmed.startsWith("+ ") -> {
+                blocks += MarkdownBlock.Bullet(trimmed.drop(2).trim())
+                index += 1
+            }
+            numberPrefix.containsMatchIn(trimmed) -> {
+                blocks += MarkdownBlock.Bullet(trimmed.replaceFirst(numberPrefix, ""))
+                index += 1
+            }
+            trimmed.startsWith(">") -> {
+                blocks += MarkdownBlock.Quote(trimmed.removePrefix(">").trim())
+                index += 1
+            }
+            else -> {
+                val paragraph = StringBuilder()
+                while (index < lines.size && !isSpecial(lines[index])) {
+                    if (paragraph.isNotEmpty()) paragraph.append('\n')
+                    paragraph.append(lines[index])
+                    index += 1
+                }
+                blocks += MarkdownBlock.Paragraph(paragraph.toString())
+            }
+        }
+    }
+    return blocks
+}
+
+private fun inlineMarkdown(raw: String): AnnotatedString = buildAnnotatedString {
+    var index = 0
+    while (index < raw.length) {
+        when {
+            raw.startsWith("`", index) -> {
+                val end = raw.indexOf('`', index + 1)
+                if (end > index) {
+                    withStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = Color(0xFF101216), color = Color(0xFFD8E8C1))) {
+                        append(raw.substring(index + 1, end))
+                    }
+                    index = end + 1
+                } else {
+                    append(raw[index])
+                    index += 1
+                }
+            }
+            raw.startsWith("**", index) -> {
+                val end = raw.indexOf("**", index + 2)
+                if (end > index) {
+                    withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { append(raw.substring(index + 2, end)) }
+                    index = end + 2
+                } else {
+                    append(raw[index])
+                    index += 1
+                }
+            }
+            raw.startsWith("*", index) -> {
+                val end = raw.indexOf('*', index + 1)
+                if (end > index + 1) {
+                    withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { append(raw.substring(index + 1, end)) }
+                    index = end + 1
+                } else {
+                    append(raw[index])
+                    index += 1
+                }
+            }
+            else -> {
+                append(raw[index])
+                index += 1
+            }
+        }
+    }
 }
 
 @Composable
-private fun MessageBubble(message: ChatMessage) {
+private fun MarkdownText(text: String) {
+    val blocks = remember(text) { parseMarkdown(text) }
+    if (blocks.isEmpty()) return
+    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        blocks.forEach { block ->
+            when (block) {
+                is MarkdownBlock.Paragraph -> Text(
+                    inlineMarkdown(block.text),
+                    color = Color(0xFFE1E4E8),
+                    fontSize = 12.sp,
+                    lineHeight = 19.sp,
+                )
+                is MarkdownBlock.Heading -> Text(
+                    inlineMarkdown(block.text),
+                    color = Color(0xFFE7E9ED),
+                    fontSize = if (block.level <= 2) 15.sp else 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    lineHeight = 20.sp,
+                )
+                is MarkdownBlock.Bullet -> Row(verticalAlignment = Alignment.Top) {
+                    Text("•", color = Color(0xFF9EB47A), fontSize = 12.sp, lineHeight = 19.sp)
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        inlineMarkdown(block.text),
+                        Modifier.weight(1f),
+                        color = Color(0xFFE1E4E8),
+                        fontSize = 12.sp,
+                        lineHeight = 19.sp,
+                    )
+                }
+                is MarkdownBlock.Quote -> Text(
+                    inlineMarkdown(block.text),
+                    Modifier.fillMaxWidth().background(Color(0xFF101216), RoundedCornerShape(7.dp)).padding(8.dp),
+                    color = Color(0xFFB7BEC7),
+                    fontSize = 11.sp,
+                    fontStyle = FontStyle.Italic,
+                    lineHeight = 17.sp,
+                )
+                is MarkdownBlock.Code -> {
+                    val scroll = rememberScrollState()
+                    Surface(color = Color(0xFF101216), shape = RoundedCornerShape(7.dp)) {
+                        Column(Modifier.fillMaxWidth().padding(9.dp)) {
+                            block.language?.let {
+                                Text(it, color = Color(0xFF9EB47A), fontSize = 8.sp)
+                                Spacer(Modifier.height(3.dp))
+                            }
+                            Text(
+                                block.text,
+                                Modifier.horizontalScroll(scroll),
+                                color = Color(0xFFD8E8C1),
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.sp,
+                                lineHeight = 15.sp,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ModelSectionLabel(label: String) {
+    Text(
+        label,
+        Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 2.dp),
+        color = PulseMuted,
+        fontSize = 8.sp,
+        letterSpacing = 1.sp,
+    )
+}
+
+@Composable
+private fun ModelOptionRow(
+    model: String,
+    selected: Boolean,
+    favorite: Boolean,
+    enabled: Boolean,
+    onSelect: () -> Unit,
+    onToggleFavorite: () -> Unit,
+) {
+    val separator = model.indexOf('/')
+    val provider = if (separator > 0) model.substring(0, separator) else ""
+    val name = if (separator > 0) model.substring(separator + 1) else model
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clickable(enabled = enabled, onClick = onSelect)
+            .padding(vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            if (provider.isNotBlank()) {
+                Text(provider, color = PulseMuted, fontSize = 8.sp)
+            }
+            Text(name, color = if (selected) PulseAccent else Color(0xFFE3E5E9), fontSize = 12.sp)
+        }
+        IconButton(onClick = onToggleFavorite, enabled = enabled, modifier = Modifier.size(30.dp)) {
+            Icon(
+                if (favorite) Icons.Filled.Star else Icons.Filled.StarBorder,
+                if (favorite) localized("Remove from favorites", "Убрать из избранного") else localized("Add to favorites", "Добавить в избранное"),
+                tint = if (favorite) PulseAccent else PulseMuted,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+        if (selected) {
+            Icon(Icons.Filled.Check, localized("Selected", "Выбрана"), tint = PulseAccent, modifier = Modifier.size(16.dp))
+        }
+    }
+}
+
+@Composable
+private fun PendingPermissionCard(
+    permission: ChatPermission,
+    busy: Boolean,
+    error: String?,
+    onDecision: (String) -> Unit,
+) {
+    Card(
+        Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF251C19)),
+        shape = RoundedCornerShape(11.dp),
+    ) {
+        Column(Modifier.padding(13.dp)) {
+            Text(
+                localized("Permission required", "Требуется разрешение"),
+                color = Color(0xFFE7A198),
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.8.sp,
+            )
+            Spacer(Modifier.height(5.dp))
+            Text(permission.action, color = Color(0xFFE1E4E8), fontSize = 12.sp, fontWeight = FontWeight.Medium)
+            permission.message?.let {
+                Text(it, Modifier.padding(top = 4.dp), color = PulseMuted, fontSize = 10.sp, lineHeight = 15.sp)
+            }
+            if (permission.resources.isNotEmpty()) {
+                Text(
+                    permission.resources.joinToString("\n"),
+                    Modifier.padding(top = 6.dp).fillMaxWidth().background(Color(0xFF101216), RoundedCornerShape(7.dp)).padding(8.dp),
+                    color = Color(0xFFB7BEC7),
+                    fontSize = 9.sp,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 8,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            error?.let {
+                Text(it, Modifier.padding(top = 6.dp), color = Color(0xFFE7A198), fontSize = 10.sp)
+            }
+            Spacer(Modifier.height(9.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                TextButton(onClick = { onDecision("reject") }, enabled = !busy, modifier = Modifier.weight(1f)) {
+                    Text(localized("Reject", "Запретить"), color = Color(0xFFE7A198), fontSize = 9.sp)
+                }
+                OutlinedButton(onClick = { onDecision("once") }, enabled = !busy, modifier = Modifier.weight(1f)) {
+                    Text(localized("Once", "Один раз"), fontSize = 9.sp)
+                }
+                Button(onClick = { onDecision("always") }, enabled = !busy, modifier = Modifier.weight(1f)) {
+                    if (busy) CircularProgressIndicator(Modifier.size(13.dp), strokeWidth = 2.dp, color = Color(0xFF171B12))
+                    else Text(localized("Always", "Всегда"), fontSize = 9.sp)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PendingQuestionCard(
+    question: ChatQuestion,
+    draft: String,
+    busy: Boolean,
+    error: String?,
+    onDraftChange: (String) -> Unit,
+    onSubmit: (String) -> Unit,
+) {
+    Card(
+        Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF1B2028)),
+        shape = RoundedCornerShape(11.dp),
+    ) {
+        Column(Modifier.padding(13.dp)) {
+            Text(
+                localized("Question from the agent", "Вопрос от агента"),
+                color = Color(0xFF9BB5E8),
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.8.sp,
+            )
+            question.title?.let {
+                Text(it, Modifier.padding(top = 5.dp), color = Color(0xFFE1E4E8), fontSize = 12.sp, fontWeight = FontWeight.Medium)
+            }
+            question.fields.forEach { field ->
+                Column(Modifier.padding(top = 6.dp)) {
+                    Text(
+                        field.title ?: field.key ?: localized("Answer", "Ответ"),
+                        color = Color(0xFFC9D2BC),
+                        fontSize = 10.sp,
+                    )
+                    field.type?.let { Text(it, color = PulseMuted, fontSize = 8.sp) }
+                    if (field.options.isNotEmpty()) {
+                        Text(field.options.joinToString(" · "), color = PulseMuted, fontSize = 9.sp, lineHeight = 13.sp)
+                    }
+                }
+            }
+            Spacer(Modifier.height(7.dp))
+            OutlinedTextField(
+                value = draft,
+                onValueChange = onDraftChange,
+                modifier = Modifier.fillMaxWidth(),
+                placeholder = {
+                    Text(
+                        localized("Type an answer, or JSON like {\"field\":\"value\"}", "Введите ответ или JSON вида {\"field\":\"value\"}"),
+                        fontSize = 10.sp,
+                    )
+                },
+                minLines = 1,
+                maxLines = 4,
+                enabled = !busy,
+            )
+            error?.let {
+                Text(it, Modifier.padding(top = 5.dp), color = Color(0xFFE7A198), fontSize = 10.sp)
+            }
+            Spacer(Modifier.height(7.dp))
+            Button(
+                onClick = { onSubmit(draft) },
+                enabled = !busy,
+                modifier = Modifier.fillMaxWidth().height(40.dp),
+            ) {
+                if (busy) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = Color(0xFF171B12))
+                else Text(localized("Send answer", "Отправить ответ"), fontSize = 10.sp)
+            }
+        }
+    }
+}
+
+private fun buildQuestionAnswer(raw: String, fields: List<ChatQuestionField>): Any {
+    val trimmed = raw.trim()
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+        runCatching { JSONObject(trimmed) }.getOrNull()?.let { return it }
+    }
+    val first = fields.firstOrNull()
+    val value: Any = when (first?.type) {
+        "number", "integer" -> trimmed.toDoubleOrNull() ?: raw
+        "boolean" -> trimmed.equals("true", ignoreCase = true) ||
+            trimmed == "1" ||
+            trimmed.equals("yes", ignoreCase = true) ||
+            trimmed.equals("y", ignoreCase = true)
+        else -> raw
+    }
+    return JSONObject().put(first?.key ?: "answer", value)
+}
+
+private sealed interface SessionFeedItem {
+    val key: String
+
+    data class Day(override val key: String, val label: String) : SessionFeedItem
+    data class Message(override val key: String, val message: ChatMessage, val block: ChatBlock?) : SessionFeedItem
+    data class Activity(override val key: String, val activities: List<ChatBlock.Activity>) : SessionFeedItem
+}
+
+/**
+ * Mirrors the desktop feed: consecutive technical parts, even across assistant messages, collapse
+ * into one activity group. Visible text or a user message ends the group.
+ */
+private fun buildSessionFeed(messages: List<ChatMessage>): List<SessionFeedItem> {
+    val flat = mutableListOf<SessionFeedItem>()
+    val group = mutableListOf<ChatBlock.Activity>()
+    var groupKey = ""
+    fun flushGroup() {
+        if (group.isEmpty()) return
+        flat += SessionFeedItem.Activity(groupKey, group.toList())
+        group.clear()
+        groupKey = ""
+    }
+    messages.forEachIndexed { messageIndex, message ->
+        val messageKey = message.id ?: "message-$messageIndex"
+        if (message.role != "assistant") {
+            flushGroup()
+            flat += SessionFeedItem.Message("message:$messageKey:$messageIndex", message, null)
+            return@forEachIndexed
+        }
+        val blocks = message.blocks
+        if (blocks.isEmpty()) {
+            if (message.content.isNotBlank()) {
+                flushGroup()
+                flat += SessionFeedItem.Message(
+                    "message:$messageKey:$messageIndex:legacy",
+                    message,
+                    ChatBlock.Text("legacy", message.content, message.startedAt),
+                )
+            }
+            return@forEachIndexed
+        }
+        blocks.forEachIndexed { blockIndex, block ->
+            if (block is ChatBlock.Activity) {
+                if (group.isEmpty()) groupKey = "activity:$messageKey:${block.id}"
+                group += block
+            } else {
+                flushGroup()
+                flat += SessionFeedItem.Message("message:$messageKey:$messageIndex:$blockIndex:${block.id}", message, block)
+            }
+        }
+    }
+    flushGroup()
+
+    val withDays = mutableListOf<SessionFeedItem>()
+    var lastDay: LocalDate? = null
+    for (item in flat) {
+        val timestamp = feedTimestamp(item)
+        if (timestamp != null) {
+            val day = Instant.ofEpochMilli(timestamp).atZone(ZoneId.systemDefault()).toLocalDate()
+            if (day != lastDay) {
+                withDays += SessionFeedItem.Day("day:$day", formatDayLabel(timestamp))
+                lastDay = day
+            }
+        }
+        withDays += item
+    }
+    return withDays
+}
+
+private fun feedTimestamp(item: SessionFeedItem): Long? = when (item) {
+    is SessionFeedItem.Day -> null
+    is SessionFeedItem.Message -> item.block?.createdAt ?: item.message.startedAt
+    is SessionFeedItem.Activity -> item.activities.firstOrNull()?.createdAt ?: item.activities.firstOrNull()?.updatedAt
+}
+
+@Composable
+private fun DayHeader(label: String) {
+    Text(
+        label,
+        Modifier.fillMaxWidth().padding(start = 4.dp, top = 8.dp),
+        color = PulseMuted,
+        fontSize = 9.sp,
+        letterSpacing = 1.2.sp,
+    )
+}
+
+@Composable
+private fun MessageFeedRow(message: ChatMessage, block: ChatBlock?) {
     val isUser = message.role == "user"
+    val isError = block is ChatBlock.Error
+    val text = when (block) {
+        is ChatBlock.Text -> block.text
+        is ChatBlock.Error -> block.text
+        else -> message.content
+    }
     val clipboard = LocalClipboardManager.current
-    var showLogs by remember(message) { mutableStateOf(false) }
-    var copied by remember(message) { mutableStateOf(false) }
+    var copied by remember(message.id, block?.id) { mutableStateOf(false) }
+    val lastTextId = message.blocks.filterIsInstance<ChatBlock.Text>().lastOrNull()?.id
+    val showMessageMeta = isUser || (block != null && block.id == lastTextId)
     val elapsedMs by produceState(
         initialValue = message.durationMs
             ?: message.startedAt?.let { (System.currentTimeMillis() - it).coerceAtLeast(0) },
@@ -846,28 +1930,41 @@ private fun MessageBubble(message: ChatMessage) {
         Modifier.fillMaxWidth(),
         horizontalAlignment = if (isUser) Alignment.End else Alignment.Start,
     ) {
-        Text(
-            if (isUser) {
-                val sender = localized("YOU", "ВЫ")
-                if (message.sourceDevice.isNullOrBlank()) sender else "$sender (${message.sourceDevice})"
-            } else localized("OPENCODE", "OPENCODE"),
+        Row(
             Modifier.padding(horizontal = 5.dp, vertical = 4.dp),
-            color = if (isUser) Color(0xFFB5D58B) else Color(0xFF99A8C4),
-            fontSize = 8.sp,
-            letterSpacing = 1.1.sp,
-            fontWeight = FontWeight.Bold,
-        )
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                if (isUser) {
+                    val sender = localized("YOU", "ВЫ")
+                    if (message.sourceDevice.isNullOrBlank()) sender else "$sender (${message.sourceDevice})"
+                } else localized("OPENCODE", "OPENCODE"),
+                color = if (isUser) Color(0xFFB5D58B) else Color(0xFF99A8C4),
+                fontSize = 8.sp,
+                letterSpacing = 1.1.sp,
+                fontWeight = FontWeight.Bold,
+            )
+            val time = formatClock(block?.createdAt ?: message.startedAt)
+            if (time.isNotBlank()) {
+                Spacer(Modifier.width(7.dp))
+                Text(time, color = Color(0xFF6F7782), fontSize = 8.sp)
+            }
+            if (!isUser && showMessageMeta) {
+                Spacer(Modifier.width(7.dp))
+                StatusPill(message.status)
+            }
+        }
         Surface(
             modifier = Modifier.fillMaxWidth(if (isUser) .9f else 1f),
             shape = RoundedCornerShape(12.dp),
             color = if (isUser) Color(0xFF1E271A) else PulsePanel,
         ) {
             Column(Modifier.padding(12.dp)) {
-                if (!isUser && message.content.isNotBlank() && message.status != "running") {
+                if (!isUser && text.isNotBlank() && message.status != "running") {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                         IconButton(
                             onClick = {
-                                clipboard.setText(AnnotatedString(message.content))
+                                clipboard.setText(AnnotatedString(text))
                                 copied = true
                             },
                             modifier = Modifier.size(28.dp),
@@ -881,45 +1978,26 @@ private fun MessageBubble(message: ChatMessage) {
                         }
                     }
                 }
-                Text(
-                    message.content.ifBlank { if (message.status == "running") localized("Working…", "Выполняется…") else "" },
-                    color = Color(0xFFE1E4E8),
-                    fontSize = 12.sp,
-                    lineHeight = 19.sp,
-                )
-                if (!isUser && message.status != null) {
-                    Spacer(Modifier.height(7.dp))
-                    StatusPill(message.status)
-                }
-                if (!isUser) elapsedMs?.let { duration ->
-                    Spacer(Modifier.height(6.dp))
+                val displayText = text.ifBlank { if (message.status == "running") localized("Working…", "Выполняется…") else "" }
+                if (isUser || isError) {
                     Text(
-                        localized("Agent time", "Время агента") +
-                            " · " +
-                            formatDuration(duration, LocalConfiguration.current.locales[0].language == "ru"),
-                        color = PulseMuted,
-                        fontSize = 9.sp,
+                        displayText,
+                        color = if (isError) Color(0xFFE7A198) else Color(0xFFE1E4E8),
+                        fontSize = 12.sp,
+                        lineHeight = 19.sp,
                     )
+                } else {
+                    MarkdownText(displayText)
                 }
-                if (!isUser && message.activities.isNotEmpty()) {
-                    Spacer(Modifier.height(9.dp))
-                    TextButton(onClick = { showLogs = !showLogs }, modifier = Modifier.height(32.dp)) {
+                if (!isUser && showMessageMeta) {
+                    elapsedMs?.let { duration ->
+                        Spacer(Modifier.height(6.dp))
                         Text(
-                            if (showLogs) localized("Hide activity log", "Скрыть журнал")
-                            else localized("Show activity log · ${message.activities.size}", "Показать журнал · ${message.activities.size}"),
-                            color = Color(0xFF9EB47A),
-                            fontSize = 10.sp,
+                            localized("Agent time", "Время агента") + " · " +
+                                formatDuration(duration, LocalConfiguration.current.locales[0].language == "ru"),
+                            color = PulseMuted,
+                            fontSize = 9.sp,
                         )
-                    }
-                    if (showLogs) {
-                        Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                            message.activities.forEach { activity ->
-                                Column(Modifier.fillMaxWidth().background(Color(0xFF101216), RoundedCornerShape(7.dp)).padding(9.dp)) {
-                                    Text(activity.title, color = Color(0xFFC9D2BC), fontSize = 10.sp, fontWeight = FontWeight.Medium)
-                                    activity.detail?.let { Text(it, color = PulseMuted, fontSize = 9.sp, lineHeight = 14.sp) }
-                                }
-                            }
-                        }
                     }
                 }
             }
@@ -927,7 +2005,126 @@ private fun MessageBubble(message: ChatMessage) {
     }
 }
 
+@Composable
+private fun ActivityGroupRow(item: SessionFeedItem.Activity) {
+    val isRussian = LocalConfiguration.current.locales[0].language == "ru"
+    var expanded by remember(item.key) { mutableStateOf(false) }
+    val running = item.activities.any { it.status == "running" }
+    val errors = item.activities.count { it.status == "error" }
+    val summary = formatActivitySummary(item.activities, isRussian)
+    val time = formatActivityTime(item.activities)
+    Column(
+        Modifier.fillMaxWidth().background(Color(0xFF12151A), RoundedCornerShape(10.dp)).padding(horizontal = 9.dp, vertical = 7.dp),
+    ) {
+        Row(
+            Modifier.fillMaxWidth().clickable { expanded = !expanded },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                if (expanded) localized("Collapse activity", "Свернуть активность") else localized("Expand activity", "Развернуть активность"),
+                tint = Color(0xFF9EB47A),
+                modifier = Modifier.size(17.dp),
+            )
+            Spacer(Modifier.width(4.dp))
+            if (running) {
+                CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 2.dp, color = Color(0xFF9BB5E8))
+                Spacer(Modifier.width(7.dp))
+            }
+            Text(summary, Modifier.weight(1f), color = Color(0xFFC9D2BC), fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (errors > 0) Text("⚠ $errors", color = Color(0xFFE7A198), fontSize = 9.sp)
+            if (time.isNotBlank()) {
+                Spacer(Modifier.width(7.dp))
+                Text(time, color = Color(0xFF6F7782), fontSize = 8.sp)
+            }
+        }
+        if (expanded) {
+            Spacer(Modifier.height(7.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                item.activities.forEach { activity -> ActivityDetailRow(activity) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ActivityDetailRow(activity: ChatBlock.Activity) {
+    val statusColor = when (activity.status) {
+        "running" -> Color(0xFF9BB5E8)
+        "error" -> Color(0xFFE7A198)
+        else -> Color(0xFF9EB47A)
+    }
+    Row(
+        Modifier.fillMaxWidth().background(Color(0xFF101216), RoundedCornerShape(7.dp)).padding(9.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Box(Modifier.padding(top = 4.dp).size(6.dp).background(statusColor, CircleShape))
+        Spacer(Modifier.width(8.dp))
+        Column(Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(activity.title, Modifier.weight(1f), color = Color(0xFFC9D2BC), fontSize = 10.sp, fontWeight = FontWeight.Medium)
+                Text(activity.status.replaceFirstChar { it.uppercase() }, color = statusColor, fontSize = 8.sp)
+            }
+            activity.detail?.let {
+                Text(it, Modifier.padding(top = 2.dp), color = PulseMuted, fontSize = 9.sp, lineHeight = 14.sp, maxLines = 8, overflow = TextOverflow.Ellipsis)
+            }
+            val time = formatActivityTime(listOf(activity))
+            if (time.isNotBlank()) {
+                Text(time, Modifier.padding(top = 3.dp), color = Color(0xFF6F7782), fontSize = 8.sp)
+            }
+        }
+    }
+}
+
+private fun formatActivitySummary(activities: List<ChatBlock.Activity>, isRussian: Boolean): String {
+    val counts = mutableMapOf<String, Int>()
+    for (activity in activities) {
+        val category = activityCategory(activity)
+        counts[category] = (counts[category] ?: 0) + 1
+    }
+    val order = listOf("commands", "reads", "edits", "searches", "thoughts", "files", "tools")
+    val summary = order.mapNotNull { category ->
+        val count = counts[category] ?: 0
+        if (count == 0) null else "${count} ${activityLabel(category, count, isRussian)}"
+    }.joinToString(", ")
+    return summary.ifBlank { if (isRussian) "активность" else "activity" }
+}
+
+private fun activityCategory(activity: ChatBlock.Activity): String {
+    if (activity.kind == "reasoning") return "thoughts"
+    if (activity.kind == "patch") return "files"
+    if (activity.kind == "status") return "tools"
+    return when ((activity.toolName ?: activity.title).lowercase(Locale.ROOT)) {
+        "bash", "shell", "execute", "run", "terminal" -> "commands"
+        "read", "view", "cat" -> "reads"
+        "edit", "write", "patch", "apply_patch", "multiedit", "create" -> "edits"
+        "glob", "grep", "search", "find", "ls", "list", "webfetch", "websearch" -> "searches"
+        else -> "tools"
+    }
+}
+
+private fun activityLabel(category: String, count: Int, isRussian: Boolean): String = when (category) {
+    "commands" -> if (isRussian) pluralRu(count, "команда", "команды", "команд") else if (count == 1) "command" else "commands"
+    "reads" -> if (isRussian) pluralRu(count, "чтение", "чтения", "чтений") else if (count == 1) "read" else "reads"
+    "edits" -> if (isRussian) pluralRu(count, "изменение", "изменения", "изменений") else if (count == 1) "edit" else "edits"
+    "searches" -> if (isRussian) pluralRu(count, "поиск", "поиска", "поисков") else if (count == 1) "search" else "searches"
+    "thoughts" -> if (isRussian) pluralRu(count, "рассуждение", "рассуждения", "рассуждений") else if (count == 1) "thought" else "thoughts"
+    "files" -> if (isRussian) pluralRu(count, "файл", "файла", "файлов") else if (count == 1) "file" else "files"
+    else -> if (isRussian) pluralRu(count, "инструмент", "инструмента", "инструментов") else if (count == 1) "tool" else "tools"
+}
+
+private fun pluralRu(count: Int, one: String, few: String, many: String): String {
+    val mod10 = count % 10
+    val mod100 = count % 100
+    return when {
+        mod10 == 1 && mod100 != 11 -> one
+        mod10 in 2..4 && (mod100 < 12 || mod100 > 14) -> few
+        else -> many
+    }
+}
+
 private fun formatDuration(durationMs: Long, isRussian: Boolean): String {
+    if (durationMs < 1_000) return if (isRussian) "${durationMs.coerceAtLeast(0)} мс" else "${durationMs.coerceAtLeast(0)} ms"
     val totalSeconds = (durationMs / 1_000).coerceAtLeast(0)
     val hours = totalSeconds / 3_600
     val minutes = (totalSeconds % 3_600) / 60
@@ -937,6 +2134,63 @@ private fun formatDuration(durationMs: Long, isRussian: Boolean): String {
         minutes > 0 -> if (isRussian) "${minutes} мин ${seconds} с" else "${minutes}m ${seconds}s"
         else -> if (isRussian) "${seconds} с" else "${seconds}s"
     }
+}
+
+private fun formatClock(timestamp: Long?): String {
+    if (timestamp == null || timestamp <= 0) return ""
+    return DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
+        .format(Instant.ofEpochMilli(timestamp).atZone(ZoneId.systemDefault()))
+}
+
+private fun formatDateTime(timestamp: Long): String {
+    val isRussian = Locale.getDefault().language == "ru"
+    val pattern = if (isRussian) "d MMMM, HH:mm" else "MMM d, HH:mm"
+    val locale = if (isRussian) Locale("ru", "RU") else Locale.US
+    return DateTimeFormatter.ofPattern(pattern, locale)
+        .format(Instant.ofEpochMilli(timestamp).atZone(ZoneId.systemDefault()))
+}
+
+private fun formatDayLabel(timestamp: Long): String {
+    val isRussian = Locale.getDefault().language == "ru"
+    val date = Instant.ofEpochMilli(timestamp).atZone(ZoneId.systemDefault()).toLocalDate()
+    val today = LocalDate.now()
+    return when (date) {
+        today -> if (isRussian) "Сегодня" else "Today"
+        today.minusDays(1) -> if (isRussian) "Вчера" else "Yesterday"
+        else -> {
+            val pattern = if (isRussian) "d MMMM yyyy" else "MMM d, yyyy"
+            val locale = if (isRussian) Locale("ru", "RU") else Locale.US
+            DateTimeFormatter.ofPattern(pattern, locale).format(date)
+        }
+    }
+}
+
+private fun formatActivityTime(activities: List<ChatBlock.Activity>): String {
+    val start = activities.minOfOrNull { it.createdAt ?: Long.MAX_VALUE }?.takeIf { it != Long.MAX_VALUE }
+    if (start == null) return ""
+    val end = activities.maxOfOrNull { it.updatedAt ?: it.createdAt ?: start } ?: start
+    val first = formatClock(start)
+    val last = formatClock(end)
+    return if (last.isBlank() || last == first) first else "$first–$last"
+}
+
+private fun appendTranscript(base: String, committed: String, partial: String): String {
+    val speech = listOf(committed, partial).map(String::trim).filter(String::isNotBlank).joinToString(" ")
+    if (speech.isBlank()) return base
+    return if (base.isBlank()) speech else base.trimEnd() + "\n" + speech
+}
+
+private fun isSessionRunning(status: String?): Boolean = when (status) {
+    null, "idle", "completed", "failed", "cancelled", "stale" -> false
+    else -> true
+}
+
+private fun sessionStatusToMessageStatus(status: String): String? = when (status) {
+    "failed" -> "error"
+    "completed" -> "completed"
+    "cancelled" -> "cancelled"
+    "running", "starting", "waiting", "needs-input" -> "running"
+    else -> null
 }
 
 @Composable

@@ -30,6 +30,7 @@ class SyncService : Service() {
     private var webSocket: WebSocket? = null
     private var reconnectDelaySeconds = 2L
     private var stopping = false
+    private val notifiedInteractions = mutableSetOf<String>()
     private val reconnectTask = Runnable { connect() }
 
     override fun onCreate() {
@@ -141,11 +142,45 @@ class SyncService : Service() {
     }
 
     private fun postSessionNotification(event: JSONObject) {
-        val status = event.optString("status")
-        if (status != "completed" && status != "error") return
         val projectName = event.optString("projectName", "OpenCode")
         val sessionName = event.optString("sessionTitle", "Session")
-        val body = if (status == "completed") "Response received" else "The session ended with an error"
+        val sessionId = event.optString("sessionId")
+        val question = event.optJSONObject("question")
+        val permission = event.optJSONObject("permission")
+        val questionId = event.optString("questionId")
+        val permissionId = event.optString("permissionId")
+        if (questionId.isNotBlank()) notifiedInteractions.remove("question:$questionId")
+        if (permissionId.isNotBlank()) notifiedInteractions.remove("permission:$permissionId")
+
+        val body: String
+        val notificationKey: String
+        when {
+            question != null -> {
+                val id = question.optString("id")
+                notificationKey = "question:$id"
+                if (!notifiedInteractions.add(notificationKey)) return
+                body = question.optString("title").takeIf { it.isNotBlank() }
+                    ?: localizedMessage("Agent is waiting for your answer", "Агент ждёт вашего ответа")
+            }
+            permission != null -> {
+                val id = permission.optString("id")
+                notificationKey = "permission:$id"
+                if (!notifiedInteractions.add(notificationKey)) return
+                body = permission.optString("action").takeIf { it.isNotBlank() }
+                    ?: localizedMessage("Agent needs permission", "Агенту нужно разрешение")
+            }
+            else -> {
+                val status = event.optString("status").ifBlank { event.optString("sessionStatus") }
+                if (status != "completed" && status != "error" && status != "cancelled") return
+                notificationKey = "session:$sessionId"
+                body = when (status) {
+                    "completed" -> localizedMessage("Response received", "Ответ готов")
+                    "cancelled" -> localizedMessage("The session was stopped", "Работа сессии остановлена")
+                    else -> localizedMessage("The session ended with an error", "Сессия завершилась ошибкой")
+                }
+            }
+        }
+
         val pendingIntent = PendingIntent.getActivity(
             this,
             0,
@@ -173,10 +208,13 @@ class SyncService : Service() {
             .setDefaults(NotificationCompat.DEFAULT_ALL)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .build()
-        val id = (event.optString("sessionId").hashCode() and 0x7fffffff).coerceAtLeast(1)
+        val id = (notificationKey.hashCode() and 0x7fffffff).coerceAtLeast(1)
         getSystemService(NotificationManager::class.java).notify(id, notification)
         wakeScreenForAlert()
     }
+
+    private fun localizedMessage(english: String, russian: String): String =
+        if (java.util.Locale.getDefault().language == "ru") russian else english
 
     @Suppress("DEPRECATION")
     private fun wakeScreenForAlert() {

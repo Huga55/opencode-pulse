@@ -13,6 +13,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
@@ -29,6 +30,7 @@ class MainActivity : ComponentActivity() {
     private var updateFile by mutableStateOf<File?>(null)
     private var updateBusy by mutableStateOf(false)
     private var fullScreenAlertsAllowed by mutableStateOf(true)
+    private var notificationsAllowed by mutableStateOf(true)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -53,9 +55,11 @@ class MainActivity : ComponentActivity() {
                     updateBusy = updateBusy,
                     updateFileReady = updateFile != null,
                     fullScreenAlertsAllowed = fullScreenAlertsAllowed,
+                    notificationsAllowed = notificationsAllowed,
                     onPair = ::pairDevice,
                     onDisconnect = ::disconnect,
                     onEnableFullScreenAlerts = ::enableFullScreenAlerts,
+                    onEnableNotifications = ::enableNotifications,
                     onCheckUpdate = ::checkForUpdate,
                     onInstallUpdate = ::installUpdate,
                     onClearPairingError = { pairingError = null },
@@ -79,6 +83,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         fullScreenAlertsAllowed = Build.VERSION.SDK_INT < 34 ||
             getSystemService(NotificationManager::class.java).canUseFullScreenIntent()
+        notificationsAllowed = NotificationManagerCompat.from(this).areNotificationsEnabled()
     }
 
     private fun loadPairing() {
@@ -175,6 +180,15 @@ class MainActivity : ComponentActivity() {
                 Uri.parse("package:$packageName"),
             ),
         )
+    }
+
+    private fun enableNotifications() {
+        val intent = if (Build.VERSION.SDK_INT >= 26) {
+            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+        } else {
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+        }
+        startActivity(intent)
     }
 
 }

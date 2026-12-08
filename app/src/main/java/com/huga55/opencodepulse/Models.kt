@@ -2,17 +2,42 @@ package com.huga55.opencodepulse
 
 import android.content.Context
 import android.content.SharedPreferences
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 
 data class ChatActivity(
     val id: String,
     val title: String,
     val detail: String?,
     val status: String,
+    val kind: String? = null,
+    val toolName: String? = null,
+    val createdAt: Long? = null,
+    val updatedAt: Long? = null,
 )
+
+sealed interface ChatBlock {
+    val id: String
+    val createdAt: Long?
+
+    data class Text(override val id: String, val text: String, override val createdAt: Long?) : ChatBlock
+    data class Error(override val id: String, val text: String, override val createdAt: Long?) : ChatBlock
+    data class Activity(
+        override val id: String,
+        val title: String,
+        val detail: String?,
+        val status: String,
+        val kind: String?,
+        val toolName: String?,
+        override val createdAt: Long?,
+        val updatedAt: Long?,
+    ) : ChatBlock
+}
 
 data class ChatMessage(
     val role: String,
@@ -25,20 +50,90 @@ data class ChatMessage(
     val sourceDevice: String? = null,
     /** OpenCode message id. Live events carry it so text binds to the correct assistant message. */
     val id: String? = null,
+    val blocks: List<ChatBlock> = emptyList(),
+)
+
+data class SyncLastTurn(
+    val durationMs: Long,
+    val outcome: String,
+)
+
+data class ChatQuestionField(
+    val key: String?,
+    val title: String?,
+    val type: String?,
+    val options: List<String>,
+)
+
+data class ChatQuestion(
+    val id: String,
+    val title: String?,
+    val fields: List<ChatQuestionField>,
+)
+
+data class ChatPermission(
+    val id: String,
+    val action: String,
+    val resources: List<String>,
+    val message: String?,
 )
 
 data class SyncSession(
     val id: String,
     val title: String,
     val updatedAt: Long,
+    val createdAt: Long? = null,
+    val status: String? = null,
+    val model: String? = null,
+    val lastTurn: SyncLastTurn? = null,
+    val pendingQuestions: List<ChatQuestion> = emptyList(),
+    val pendingPermissions: List<ChatPermission> = emptyList(),
     val messages: List<ChatMessage>,
 )
 
 data class SyncProject(
     val name: String,
+    val model: String,
     val activeSessionId: String,
     val sessions: List<SyncSession>,
 )
+
+data class CommandResult(
+    val ok: Boolean,
+    val error: String? = null,
+    val data: JSONObject? = null,
+)
+
+object ModelPreferences {
+    private const val PREFS = "model_choices"
+    private const val FAVORITES = "favorites"
+    private const val RECENTS = "recents"
+    private const val MAX_RECENTS = 8
+
+    private fun prefs(context: Context) =
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    fun favorites(context: Context): Set<String> =
+        prefs(context).getStringSet(FAVORITES, emptySet())?.toSet() ?: emptySet()
+
+    fun recents(context: Context): List<String> =
+        prefs(context).getString(RECENTS, "").orEmpty().split('\n').map(String::trim).filter(String::isNotBlank)
+
+    fun toggleFavorite(context: Context, model: String): Set<String> {
+        if (model.isBlank()) return favorites(context)
+        val next = favorites(context).toMutableSet()
+        if (!next.add(model)) next.remove(model)
+        prefs(context).edit().putStringSet(FAVORITES, next).apply()
+        return next
+    }
+
+    fun addRecent(context: Context, model: String): List<String> {
+        if (model.isBlank()) return recents(context)
+        val next = (listOf(model) + recents(context).filter { it != model }).take(MAX_RECENTS)
+        prefs(context).edit().putString(RECENTS, next.joinToString("\n")).apply()
+        return next
+    }
+}
 
 data class CompanionState(
     val connected: Boolean = false,
@@ -59,6 +154,7 @@ object SyncRepository {
     private var preferences: SharedPreferences? = null
     private var visibleSessionKey: String? = null
     private var commandSender: ((String) -> Boolean)? = null
+    private val pendingCommands = ConcurrentHashMap<String, CompletableDeferred<CommandResult>>()
     val state: StateFlow<CompanionState> = mutableState
 
     fun initialize(context: Context) {
@@ -100,6 +196,11 @@ object SyncRepository {
     fun setCommandSender(sender: ((String) -> Boolean)?) {
         synchronized(trackingLock) {
             commandSender = sender
+            if (sender == null) {
+                val disconnected = CommandResult(false, "Desktop connection lost.")
+                pendingCommands.values.forEach { it.complete(disconnected) }
+                pendingCommands.clear()
+            }
         }
     }
 
@@ -124,6 +225,78 @@ object SyncRepository {
             .put("name", name.trim())
             .toString()
         return sendCommand(payload)
+    }
+
+    suspend fun sendPromptRequest(projectName: String, sessionId: String, prompt: String): CommandResult =
+        request("prompt") {
+            put("projectName", projectName)
+            put("sessionId", sessionId)
+            put("prompt", prompt)
+        }
+
+    suspend fun createSession(projectName: String): CommandResult =
+        request("create-session") { put("projectName", projectName) }
+
+    suspend fun deleteSession(projectName: String, sessionId: String): CommandResult =
+        request("delete-session") {
+            put("projectName", projectName)
+            put("sessionId", sessionId)
+        }
+
+    suspend fun renameSession(projectName: String, sessionId: String, title: String): CommandResult =
+        request("rename-session") {
+            put("projectName", projectName)
+            put("sessionId", sessionId)
+            put("title", title)
+        }
+
+    suspend fun replyQuestion(projectName: String, sessionId: String, questionId: String, answer: Any): CommandResult =
+        request("reply-question") {
+            put("projectName", projectName)
+            put("sessionId", sessionId)
+            put("questionId", questionId)
+            put("answer", answer)
+        }
+
+    suspend fun replyPermission(projectName: String, sessionId: String, requestId: String, decision: String): CommandResult =
+        request("reply-permission") {
+            put("projectName", projectName)
+            put("sessionId", sessionId)
+            put("requestId", requestId)
+            put("decision", decision)
+        }
+
+    suspend fun setModel(projectName: String, model: String): CommandResult =
+        request("set-model") {
+            put("projectName", projectName)
+            put("model", model)
+        }
+
+    suspend fun listModels(projectName: String): CommandResult =
+        request("list-models") { put("projectName", projectName) }
+
+    suspend fun interrupt(projectName: String, sessionId: String): CommandResult =
+        request("interrupt") {
+            put("projectName", projectName)
+            put("sessionId", sessionId)
+        }
+
+    private suspend fun request(type: String, fields: JSONObject.() -> Unit): CommandResult {
+        val requestId = java.util.UUID.randomUUID().toString()
+        val deferred = CompletableDeferred<CommandResult>()
+        pendingCommands[requestId] = deferred
+        val payload = JSONObject()
+            .put("type", type)
+            .put("requestId", requestId)
+            .apply(fields)
+            .toString()
+        if (!sendCommand(payload)) {
+            pendingCommands.remove(requestId)
+            return CommandResult(false, "The desktop is not connected.")
+        }
+        val result = withTimeoutOrNull(90_000) { deferred.await() }
+        pendingCommands.remove(requestId)
+        return result ?: CommandResult(false, "The desktop did not answer.")
     }
 
     private fun sendCommand(payload: String): Boolean = synchronized(trackingLock) {
@@ -170,11 +343,18 @@ object SyncRepository {
             }
             "event" -> applyEvent(data)
             "command-result" -> {
-                if (!data.optBoolean("ok")) {
+                val requestId = data.optString("requestId")
+                val result = CommandResult(
+                    ok = data.optBoolean("ok"),
+                    error = data.optString("error").takeIf { it.isNotBlank() },
+                    data = data.optJSONObject("data"),
+                )
+                if (!result.ok) {
                     mutableState.value = mutableState.value.copy(
-                        commandError = data.optString("error").takeIf { it.isNotBlank() } ?: "The desktop rejected this request.",
+                        commandError = result.error ?: "The desktop rejected this request.",
                     )
                 }
+                pendingCommands.remove(requestId)?.complete(result)
             }
         }
         return data
@@ -188,19 +368,58 @@ object SyncRepository {
             val current = mutableState.value
             val projects = sortProjects(current.projects.map { project ->
                 if (project.name != projectName) project else project.copy(
-                    sessions = project.sessions.map { session ->
+                    sessions = project.sessions.map sessionLoop@ { session ->
                         if (session.id != sessionId) session else {
+                            val targetId = event.optString("messageId").takeIf { it.isNotBlank() }
+                            val hasMessageUpdate = targetId != null || event.has("text") || event.has("activity")
+                            val eventSessionStatus = event.optString("sessionStatus").takeIf { it.isNotBlank() }
+                                ?: if (!hasMessageUpdate) event.optString("status").takeIf { it.isNotBlank() } else null
+                            val title = event.optString("sessionTitle").takeIf { it.isNotBlank() } ?: session.title
+                            val questions = session.pendingQuestions.toMutableList()
+                            event.optJSONObject("question")?.let { raw ->
+                                val question = parseQuestion(raw)
+                                val questionIndex = questions.indexOfFirst { it.id == question.id }
+                                if (questionIndex < 0) questions += question else questions[questionIndex] = question
+                            }
+                            event.optString("questionId").takeIf { it.isNotBlank() }?.let { resolved ->
+                                questions.removeAll { it.id == resolved }
+                            }
+                            val permissions = session.pendingPermissions.toMutableList()
+                            event.optJSONObject("permission")?.let { raw ->
+                                val permission = parsePermission(raw)
+                                val permissionIndex = permissions.indexOfFirst { it.id == permission.id }
+                                if (permissionIndex < 0) permissions += permission else permissions[permissionIndex] = permission
+                            }
+                            event.optString("permissionId").takeIf { it.isNotBlank() }?.let { resolved ->
+                                permissions.removeAll { it.id == resolved }
+                            }
+                            if (!hasMessageUpdate) {
+                                return@sessionLoop session.copy(
+                                    title = title,
+                                    status = eventSessionStatus ?: session.status,
+                                    pendingQuestions = questions,
+                                    pendingPermissions = permissions,
+                                    updatedAt = System.currentTimeMillis(),
+                                )
+                            }
                             val messages = session.messages.toMutableList()
                             // Live events carry the OpenCode message id. Bind text/activity to that
                             // exact assistant message; never assume the last one is current.
-                            val targetId = event.optString("messageId").takeIf { it.isNotBlank() }
                             var index = if (targetId != null) {
                                 messages.indexOfFirst { it.role == "assistant" && it.id == targetId }
                             } else {
                                 messages.lastIndex.takeIf { it >= 0 && messages[it].role == "assistant" } ?: -1
                             }
+                            val updatedAt = System.currentTimeMillis()
+                            val partCreatedAt = event.optLong("createdAt").takeIf {
+                                event.has("createdAt") && !event.isNull("createdAt") && it > 0
+                            }
                             if (index < 0) {
-                                messages += ChatMessage("assistant", "", "running", null, emptyList(), id = targetId)
+                                messages += ChatMessage(
+                                    "assistant", "", "running", null, emptyList(),
+                                    startedAt = partCreatedAt ?: updatedAt,
+                                    id = targetId,
+                                )
                                 index = messages.lastIndex
                             }
                             val previous = messages[index]
@@ -210,13 +429,45 @@ object SyncRepository {
                                 val activityIndex = activities.indexOfFirst { it.id == activity.id }
                                 if (activityIndex < 0) activities += activity else activities[activityIndex] = activity
                             }
+                            val blocks = previous.blocks.toMutableList()
+                            val partId = event.optString("partId").takeIf { it.isNotBlank() }
+                            val textDelta = event.optString("text", "")
+                            if (textDelta.isNotEmpty()) {
+                                val blockIndex = if (partId != null) blocks.indexOfFirst { it.id == partId && it is ChatBlock.Text } else -1
+                                if (blockIndex >= 0) {
+                                    val block = blocks[blockIndex] as ChatBlock.Text
+                                    blocks[blockIndex] = block.copy(text = block.text + textDelta)
+                                } else {
+                                    blocks += ChatBlock.Text(partId ?: "text-$updatedAt", textDelta, partCreatedAt ?: previous.startedAt)
+                                }
+                            }
+                            event.optJSONObject("activity")?.let { raw ->
+                                val activity = parseActivity(raw)
+                                val block = ChatBlock.Activity(
+                                    id = activity.id,
+                                    title = activity.title,
+                                    detail = activity.detail,
+                                    status = activity.status,
+                                    kind = activity.kind,
+                                    toolName = activity.toolName,
+                                    createdAt = activity.createdAt,
+                                    updatedAt = activity.updatedAt,
+                                )
+                                val blockIndex = blocks.indexOfFirst { it.id == activity.id }
+                                if (blockIndex < 0) blocks += block else blocks[blockIndex] = block
+                            }
+                            val content = if (blocks.any { it is ChatBlock.Text }) {
+                                blocks.filterIsInstance<ChatBlock.Text>().joinToString("\n") { it.text }
+                            } else {
+                                previous.content + textDelta
+                            }
                             val status = event.optString("status").takeIf { it.isNotBlank() } ?: previous.status
-                            val updatedAt = System.currentTimeMillis()
                             messages[index] = previous.copy(
-                                content = previous.content + event.optString("text", ""),
+                                content = content,
                                 status = status,
                                 progress = event.optString("progress").takeIf { it.isNotBlank() } ?: previous.progress,
                                 activities = activities,
+                                blocks = blocks,
                                 durationMs = event.optLong("durationMs").takeIf {
                                     event.has("durationMs") && !event.isNull("durationMs") && it >= 0
                                 } ?: previous.durationMs,
@@ -226,7 +477,10 @@ object SyncRepository {
                                 markSeenLocked(key, updatedAt)
                             }
                             session.copy(
-                                title = event.optString("sessionTitle").takeIf { it.isNotBlank() } ?: session.title,
+                                title = title,
+                                status = eventSessionStatus ?: session.status,
+                                pendingQuestions = questions,
+                                pendingPermissions = permissions,
                                 updatedAt = updatedAt,
                                 messages = messages,
                             )
@@ -255,6 +509,14 @@ object SyncRepository {
                                 id = session.optString("id"),
                                 title = session.optString("title", "Session"),
                                 updatedAt = session.optLong("updatedAt"),
+                                createdAt = session.optLong("createdAt").takeIf {
+                                    session.has("createdAt") && !session.isNull("createdAt") && it > 0
+                                },
+                                status = session.optString("status").takeIf { it.isNotBlank() },
+                                model = parseModelName(session.optJSONObject("model")),
+                                lastTurn = parseLastTurn(session.optJSONObject("lastTurn")),
+                                pendingQuestions = parseQuestions(session.optJSONArray("pendingQuestions")),
+                                pendingPermissions = parsePermissions(session.optJSONArray("pendingPermissions")),
                                 messages = parseMessages(session.optJSONArray("messages")),
                             ),
                         )
@@ -263,6 +525,7 @@ object SyncRepository {
                 add(
                     SyncProject(
                         name = project.optString("name"),
+                        model = project.optString("model"),
                         activeSessionId = project.optString("activeSessionId"),
                         sessions = sessions.sortedByDescending { it.updatedAt },
                     ),
@@ -317,24 +580,93 @@ object SyncRepository {
                         add(parseActivity(activity))
                     }
                 }
+                val content = message.optString("content")
+                val startedAt = message.optLong("startedAt").takeIf {
+                    message.has("startedAt") && !message.isNull("startedAt") && it > 0
+                }
                 add(
                     ChatMessage(
                         role = message.optString("role"),
-                        content = message.optString("content"),
+                        content = content,
                         status = message.optString("status").takeIf { it.isNotBlank() },
                         progress = message.optString("progress").takeIf { it.isNotBlank() },
                         activities = activities,
-                        startedAt = message.optLong("startedAt").takeIf {
-                            message.has("startedAt") && !message.isNull("startedAt") && it > 0
-                        },
+                        startedAt = startedAt,
                         durationMs = message.optLong("durationMs").takeIf {
                             message.has("durationMs") && !message.isNull("durationMs") && it >= 0
                         },
                         sourceDevice = message.optString("sourceDevice").takeIf { it.isNotBlank() },
                         id = message.optString("id").takeIf { it.isNotBlank() },
+                        blocks = parseBlocks(message.optJSONArray("blocks"), content, activities, startedAt),
                     ),
                 )
             }
+        }
+    }
+
+    private fun parseBlocks(
+        raw: JSONArray?,
+        content: String,
+        activities: List<ChatActivity>,
+        startedAt: Long?,
+    ): List<ChatBlock> {
+        if (raw != null) {
+            return buildList {
+                for (index in 0 until raw.length()) {
+                    val block = raw.optJSONObject(index) ?: continue
+                    when (block.optString("type")) {
+                        "text" -> {
+                            val text = block.optString("text")
+                            if (text.isNotBlank()) {
+                                add(ChatBlock.Text(block.optString("id"), text, block.optLong("createdAt").takeIf {
+                                    block.has("createdAt") && !block.isNull("createdAt") && it > 0
+                                }))
+                            }
+                        }
+                        "error" -> {
+                            val text = block.optString("text")
+                            if (text.isNotBlank()) {
+                                add(ChatBlock.Error(block.optString("id"), text, block.optLong("createdAt").takeIf {
+                                    block.has("createdAt") && !block.isNull("createdAt") && it > 0
+                                }))
+                            }
+                        }
+                        "activity" -> {
+                            val activity = parseActivity(block)
+                            add(
+                                ChatBlock.Activity(
+                                    id = activity.id,
+                                    title = activity.title,
+                                    detail = activity.detail,
+                                    status = activity.status,
+                                    kind = activity.kind,
+                                    toolName = activity.toolName,
+                                    createdAt = activity.createdAt,
+                                    updatedAt = activity.updatedAt,
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        // Older desktops send only content/activities; keep those devices usable.
+        return buildList {
+            activities.forEach { activity ->
+                add(
+                    ChatBlock.Activity(
+                        id = activity.id,
+                        title = activity.title,
+                        detail = activity.detail,
+                        status = activity.status,
+                        kind = activity.kind,
+                        toolName = activity.toolName,
+                        createdAt = activity.createdAt,
+                        updatedAt = activity.updatedAt,
+                    ),
+                )
+            }
+            if (content.isNotBlank()) add(ChatBlock.Text("legacy-text", content, startedAt))
         }
     }
 
@@ -343,7 +675,101 @@ object SyncRepository {
         title = raw.optString("title"),
         detail = raw.optString("detail").takeIf { it.isNotBlank() },
         status = raw.optString("status"),
+        kind = raw.optString("kind").takeIf { it.isNotBlank() },
+        toolName = raw.optString("toolName").takeIf { it.isNotBlank() },
+        createdAt = raw.optLong("createdAt").takeIf {
+            raw.has("createdAt") && !raw.isNull("createdAt") && it > 0
+        },
+        updatedAt = raw.optLong("updatedAt").takeIf {
+            raw.has("updatedAt") && !raw.isNull("updatedAt") && it > 0
+        },
     )
+
+    private fun parseQuestions(raw: JSONArray?): List<ChatQuestion> {
+        if (raw == null) return emptyList()
+        return buildList {
+            for (index in 0 until raw.length()) {
+                raw.optJSONObject(index)?.let { add(parseQuestion(it)) }
+            }
+        }
+    }
+
+    private fun parseQuestion(raw: JSONObject): ChatQuestion = ChatQuestion(
+        id = raw.optString("id"),
+        title = raw.optString("title").takeIf { it.isNotBlank() },
+        fields = parseQuestionFields(raw.opt("fields")),
+    )
+
+    private fun parseQuestionFields(raw: Any?): List<ChatQuestionField> {
+        val array = raw as? JSONArray ?: return emptyList()
+        return buildList {
+            for (index in 0 until array.length()) {
+                val field = array.optJSONObject(index) ?: continue
+                val options = field.optJSONArray("options")
+                add(
+                    ChatQuestionField(
+                        key = field.optString("key").takeIf { it.isNotBlank() },
+                        title = field.optString("title").takeIf { it.isNotBlank() },
+                        type = field.optString("type").takeIf { it.isNotBlank() },
+                        options = buildList {
+                            if (options != null) {
+                                for (optionIndex in 0 until options.length()) {
+                                    val option = options.opt(optionIndex)
+                                    val label = when (option) {
+                                        is JSONObject -> option.optString("value").ifBlank { option.optString("label") }
+                                        null -> ""
+                                        else -> option.toString()
+                                    }
+                                    if (label.isNotBlank()) add(label)
+                                }
+                            }
+                        },
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun parsePermissions(raw: JSONArray?): List<ChatPermission> {
+        if (raw == null) return emptyList()
+        return buildList {
+            for (index in 0 until raw.length()) {
+                raw.optJSONObject(index)?.let { add(parsePermission(it)) }
+            }
+        }
+    }
+
+    private fun parsePermission(raw: JSONObject): ChatPermission {
+        val resources = raw.optJSONArray("resources")
+        return ChatPermission(
+            id = raw.optString("id"),
+            action = raw.optString("action"),
+            resources = buildList {
+                if (resources != null) {
+                    for (index in 0 until resources.length()) {
+                        val value = resources.optString(index)
+                        if (value.isNotBlank()) add(value)
+                    }
+                }
+            },
+            message = raw.optString("message").takeIf { it.isNotBlank() },
+        )
+    }
+
+    private fun parseModelName(raw: JSONObject?): String? {
+        if (raw == null) return null
+        val provider = raw.optString("providerID").takeIf { it.isNotBlank() }
+        val id = raw.optString("id").takeIf { it.isNotBlank() } ?: return null
+        return if (provider != null) "$provider/$id" else id
+    }
+
+    private fun parseLastTurn(raw: JSONObject?): SyncLastTurn? {
+        if (raw == null) return null
+        val duration = raw.optLong("durationMs").takeIf {
+            raw.has("durationMs") && !raw.isNull("durationMs") && it >= 0
+        } ?: return null
+        return SyncLastTurn(duration, raw.optString("outcome", "completed"))
+    }
 
     private const val READ_STATE_PREFS = "session_read_state"
     private const val READ_STATE_PREFIX = "session:"
