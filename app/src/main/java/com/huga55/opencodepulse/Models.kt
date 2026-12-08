@@ -83,6 +83,7 @@ data class SyncSession(
     val title: String,
     val updatedAt: Long,
     val createdAt: Long? = null,
+    val seenAt: Long? = null,
     val status: String? = null,
     val model: String? = null,
     val lastTurn: SyncLastTurn? = null,
@@ -178,6 +179,7 @@ object SyncRepository {
             findSession(mutableState.value.projects, projectName, sessionId)?.let {
                 markSeenLocked(key, it.updatedAt)
             }
+            sendSeen(projectName, sessionId)
             mutableState.value = mutableState.value.copy(unreadSessionKeys = updateUnreadLocked(mutableState.value.projects))
         }
     }
@@ -305,6 +307,17 @@ object SyncRepository {
         sender(payload)
     }
 
+    private fun sendSeen(projectName: String, sessionId: String) {
+        if (!mutableState.value.connected || sessionId.isBlank()) return
+        val payload = JSONObject()
+            .put("type", "mark-seen")
+            .put("requestId", java.util.UUID.randomUUID().toString())
+            .put("projectName", projectName)
+            .put("sessionId", sessionId)
+            .toString()
+        sendCommand(payload)
+    }
+
     fun setPairingRevoked() {
         mutableState.value = mutableState.value.copy(
             connected = false,
@@ -330,6 +343,7 @@ object SyncRepository {
         when (data.optString("type")) {
             "snapshot" -> synchronized(trackingLock) {
                 val projects = sortProjects(parseProjects(data.optJSONArray("projects")))
+                applySeenMarkers(projects)
                 val permissions = data.optJSONObject("permissions")
                 mutableState.value = mutableState.value.copy(
                     projects = projects,
@@ -375,6 +389,12 @@ object SyncRepository {
                             val eventSessionStatus = event.optString("sessionStatus").takeIf { it.isNotBlank() }
                                 ?: if (!hasMessageUpdate) event.optString("status").takeIf { it.isNotBlank() } else null
                             val title = event.optString("sessionTitle").takeIf { it.isNotBlank() } ?: session.title
+                            val eventSeenAt = event.optLong("seenAt").takeIf {
+                                event.has("seenAt") && !event.isNull("seenAt") && it > 0
+                            }
+                            if (eventSeenAt != null) {
+                                markSeenLocked(sessionKey(projectName, sessionId), eventSeenAt)
+                            }
                             val questions = session.pendingQuestions.toMutableList()
                             event.optJSONObject("question")?.let { raw ->
                                 val question = parseQuestion(raw)
@@ -397,6 +417,7 @@ object SyncRepository {
                                 return@sessionLoop session.copy(
                                     title = title,
                                     status = eventSessionStatus ?: session.status,
+                                    seenAt = eventSeenAt ?: session.seenAt,
                                     pendingQuestions = questions,
                                     pendingPermissions = permissions,
                                     updatedAt = System.currentTimeMillis(),
@@ -473,12 +494,15 @@ object SyncRepository {
                                 } ?: previous.durationMs,
                             )
                             val key = sessionKey(projectName, sessionId)
-                            if (key == visibleSessionKey && isUnreadResponse(messages[index])) {
+                            val seenNow = key == visibleSessionKey && isUnreadResponse(messages[index])
+                            if (seenNow) {
                                 markSeenLocked(key, updatedAt)
+                                sendSeen(projectName, sessionId)
                             }
                             session.copy(
                                 title = title,
                                 status = eventSessionStatus ?: session.status,
+                                seenAt = eventSeenAt ?: if (seenNow) updatedAt else session.seenAt,
                                 pendingQuestions = questions,
                                 pendingPermissions = permissions,
                                 updatedAt = updatedAt,
@@ -511,6 +535,9 @@ object SyncRepository {
                                 updatedAt = session.optLong("updatedAt"),
                                 createdAt = session.optLong("createdAt").takeIf {
                                     session.has("createdAt") && !session.isNull("createdAt") && it > 0
+                                },
+                                seenAt = session.optLong("seenAt").takeIf {
+                                    session.has("seenAt") && !session.isNull("seenAt") && it > 0
                                 },
                                 status = session.optString("status").takeIf { it.isNotBlank() },
                                 model = parseModelName(session.optJSONObject("model")),
@@ -548,8 +575,11 @@ object SyncRepository {
                 val key = sessionKey(project.name, session.id)
                 if (key == visibleSessionKey) {
                     markSeenLocked(key, session.updatedAt)
-                } else if (isUnreadResponse(session.messages.lastOrNull { it.role == "assistant" }) &&
-                    session.updatedAt > (lastSeenAt[key] ?: 0L)
+                } else if (
+                    session.updatedAt > (lastSeenAt[key] ?: 0L) &&
+                    (isUnreadResponse(session.messages.lastOrNull { it.role == "assistant" }) ||
+                        session.pendingQuestions.isNotEmpty() ||
+                        session.pendingPermissions.isNotEmpty())
                 ) {
                     add(key)
                 }
@@ -566,6 +596,14 @@ object SyncRepository {
         if (updatedAt <= (lastSeenAt[key] ?: Long.MIN_VALUE)) return
         lastSeenAt[key] = updatedAt
         preferences?.edit()?.putLong("$READ_STATE_PREFIX$key", updatedAt)?.apply()
+    }
+
+    private fun applySeenMarkers(projects: List<SyncProject>) {
+        for (project in projects) {
+            for (session in project.sessions) {
+                session.seenAt?.let { markSeenLocked(sessionKey(project.name, session.id), it) }
+            }
+        }
     }
 
     private fun parseMessages(raw: JSONArray?): List<ChatMessage> {
