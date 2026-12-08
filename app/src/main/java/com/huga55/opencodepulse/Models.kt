@@ -23,6 +23,8 @@ data class ChatMessage(
     val startedAt: Long? = null,
     val durationMs: Long? = null,
     val sourceDevice: String? = null,
+    /** OpenCode message id. Live events carry it so text binds to the correct assistant message. */
+    val id: String? = null,
 )
 
 data class SyncSession(
@@ -189,9 +191,16 @@ object SyncRepository {
                     sessions = project.sessions.map { session ->
                         if (session.id != sessionId) session else {
                             val messages = session.messages.toMutableList()
-                            var index = messages.lastIndex
-                            if (index < 0 || messages[index].role != "assistant") {
-                                messages += ChatMessage("assistant", "", "running", null, emptyList())
+                            // Live events carry the OpenCode message id. Bind text/activity to that
+                            // exact assistant message; never assume the last one is current.
+                            val targetId = event.optString("messageId").takeIf { it.isNotBlank() }
+                            var index = if (targetId != null) {
+                                messages.indexOfFirst { it.role == "assistant" && it.id == targetId }
+                            } else {
+                                messages.lastIndex.takeIf { it >= 0 && messages[it].role == "assistant" } ?: -1
+                            }
+                            if (index < 0) {
+                                messages += ChatMessage("assistant", "", "running", null, emptyList(), id = targetId)
                                 index = messages.lastIndex
                             }
                             val previous = messages[index]
@@ -322,6 +331,7 @@ object SyncRepository {
                             message.has("durationMs") && !message.isNull("durationMs") && it >= 0
                         },
                         sourceDevice = message.optString("sourceDevice").takeIf { it.isNotBlank() },
+                        id = message.optString("id").takeIf { it.isNotBlank() },
                     ),
                 )
             }
