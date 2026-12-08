@@ -169,6 +169,13 @@ class SyncService : Service() {
                 body = permission.optString("action").takeIf { it.isNotBlank() }
                     ?: localizedMessage("Agent needs permission", "Агенту нужно разрешение")
             }
+            event.optBoolean("testNotification") -> {
+                notificationKey = "test:${event.optLong("sentAt")}:$sessionId"
+                body = localizedMessage(
+                    "Test notification from desktop. Sync notifications are working.",
+                    "Тестовое уведомление с компьютера. Уведомления синхронизации работают.",
+                )
+            }
             else -> {
                 val status = event.optString("status").ifBlank { event.optString("sessionStatus") }
                 if (status != "completed" && status != "error" && status != "cancelled") return
