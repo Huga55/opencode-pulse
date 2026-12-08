@@ -1,17 +1,23 @@
 package com.huga55.opencodepulse
 
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkRequest
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -29,13 +35,27 @@ class SyncService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var webSocket: WebSocket? = null
     private var reconnectDelaySeconds = 2L
+    private var connectInFlight = false
     private var stopping = false
     private val notifiedInteractions = mutableSetOf<String>()
     private val reconnectTask = Runnable { connect() }
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            handler.post {
+                if (!SyncRepository.state.value.connected && !connectInFlight) reconnectNow()
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannels()
+        runCatching {
+            getSystemService(ConnectivityManager::class.java).registerNetworkCallback(
+                NetworkRequest.Builder().build(),
+                networkCallback,
+            )
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -59,7 +79,7 @@ class SyncService : Service() {
         } else {
             startForeground(SERVICE_NOTIFICATION_ID, notification)
         }
-        connect()
+        if (intent?.action == ACTION_RECONNECT) reconnectNow() else connect()
         return START_STICKY
     }
 
@@ -68,14 +88,50 @@ class SyncService : Service() {
     override fun onDestroy() {
         stopping = true
         handler.removeCallbacks(reconnectTask)
+        runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(networkCallback) }
         webSocket?.cancel()
+        webSocket = null
         SyncRepository.setCommandSender(null)
         SyncRepository.setConnected(false)
         super.onDestroy()
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        if (!stopping) {
+            val restart = Intent(applicationContext, SyncService::class.java)
+            val pending = PendingIntent.getForegroundService(
+                this,
+                1001,
+                restart,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            runCatching {
+                getSystemService(AlarmManager::class.java).set(
+                    AlarmManager.ELAPSED_REALTIME,
+                    SystemClock.elapsedRealtime() + 1_500,
+                    pending,
+                )
+            }
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
+    private fun reconnectNow() {
+        if (stopping) return
+        handler.removeCallbacks(reconnectTask)
+        reconnectDelaySeconds = 2
+        connectInFlight = false
+        val previous = webSocket
+        webSocket = null
+        SyncRepository.setCommandSender(null)
+        SyncRepository.setConnected(false, "Reconnecting to desktop…")
+        previous?.cancel()
+        connect()
+    }
+
     private fun connect() {
         if (stopping) return
+        if (webSocket != null && SyncRepository.state.value.connected) return
         val credentials = try {
             SecureStorage.load(this)
         } catch (error: Exception) {
@@ -89,6 +145,7 @@ class SyncService : Service() {
             return
         }
         SyncRepository.setConnected(false, "Connecting to desktop…")
+        connectInFlight = true
         val client = PairingClient.pinnedClient(credentials.fingerprint).newBuilder()
             .pingInterval(25, TimeUnit.SECONDS)
             .connectTimeout(10, TimeUnit.SECONDS)
@@ -99,17 +156,22 @@ class SyncService : Service() {
             .build()
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (this@SyncService.webSocket !== webSocket) return
                 reconnectDelaySeconds = 2
+                connectInFlight = false
                 SyncRepository.setCommandSender { webSocket.send(it) }
                 SyncRepository.setConnected(true)
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (this@SyncService.webSocket !== webSocket) return
                 val data = SyncRepository.accept(text) ?: return
                 if (data.optString("type") == "event") postSessionNotification(data)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (this@SyncService.webSocket !== webSocket) return
+                connectInFlight = false
                 SyncRepository.setCommandSender(null)
                 if (code == 4001) {
                     stopping = true
@@ -121,6 +183,8 @@ class SyncService : Service() {
             }
 
             override fun onFailure(webSocket: WebSocket, error: Throwable, response: Response?) {
+                if (this@SyncService.webSocket !== webSocket) return
+                connectInFlight = false
                 SyncRepository.setCommandSender(null)
                 if (response?.code == 401) {
                     stopping = true
@@ -268,6 +332,7 @@ class SyncService : Service() {
 
     companion object {
         const val ACTION_STOP = "com.huga55.opencodepulse.STOP_SYNC"
+        const val ACTION_RECONNECT = "com.huga55.opencodepulse.RECONNECT_SYNC"
         private const val SERVICE_CHANNEL = "desktop_connection"
         private const val ALERT_CHANNEL = "session_updates_v2"
         private const val SERVICE_NOTIFICATION_ID = 101

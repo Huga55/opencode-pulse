@@ -84,6 +84,12 @@ class MainActivity : ComponentActivity() {
         fullScreenAlertsAllowed = Build.VERSION.SDK_INT < 34 ||
             getSystemService(NotificationManager::class.java).canUseFullScreenIntent()
         notificationsAllowed = NotificationManagerCompat.from(this).areNotificationsEnabled()
+        if (paired) {
+            ContextCompat.startForegroundService(
+                this,
+                Intent(this, SyncService::class.java).setAction(SyncService.ACTION_RECONNECT),
+            )
+        }
     }
 
     private fun loadPairing() {
