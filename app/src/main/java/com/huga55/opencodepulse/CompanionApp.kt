@@ -49,6 +49,7 @@ import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material.icons.filled.Stop
@@ -133,6 +134,7 @@ fun OpenCodePulseApp(
     onEnableFullScreenAlerts: () -> Unit,
     onEnableNotifications: () -> Unit,
     onDismissNotificationsBanner: () -> Unit,
+    onReconnect: () -> Unit,
     onCheckUpdate: () -> Unit,
     onInstallUpdate: () -> Unit,
     onClearPairingError: () -> Unit,
@@ -256,6 +258,7 @@ fun OpenCodePulseApp(
                 onEnableFullScreenAlerts = onEnableFullScreenAlerts,
                 onEnableNotifications = onEnableNotifications,
                 onDismissNotificationsBanner = onDismissNotificationsBanner,
+                onReconnect = onReconnect,
                 onCheckUpdate = onCheckUpdate,
                 onInstallUpdate = onInstallUpdate,
             )
@@ -466,10 +469,11 @@ private fun HomeScreen(
     onEnableFullScreenAlerts: () -> Unit,
     onEnableNotifications: () -> Unit,
     onDismissNotificationsBanner: () -> Unit,
+    onReconnect: () -> Unit,
     onCheckUpdate: () -> Unit,
     onInstallUpdate: () -> Unit,
 ) {
-    var showRenameDialog by rememberSaveable { mutableStateOf(false) }
+    var showSettings by rememberSaveable { mutableStateOf(false) }
     var deviceNameDraft by rememberSaveable(state.deviceName) { mutableStateOf(state.deviceName) }
     var renameError by remember { mutableStateOf<String?>(null) }
     var createError by remember { mutableStateOf<String?>(null) }
@@ -484,39 +488,40 @@ private fun HomeScreen(
     val canManage = state.connected && state.canSendPrompts
     Column(Modifier.fillMaxSize().background(Color(0xFF0D0F12))) {
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp),
+            Modifier.fillMaxWidth().padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            BrandMark(size = 36)
-            Spacer(Modifier.width(11.dp))
+            BrandMark(size = 28)
+            Spacer(Modifier.width(9.dp))
             Column(Modifier.weight(1f)) {
-                Text("OpenCode Pulse", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                Text("OpenCode Pulse", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.size(7.dp).background(if (state.connected) PulseAccent else Color(0xFFE0A198), CircleShape))
-                    Spacer(Modifier.width(6.dp))
+                    Box(Modifier.size(6.dp).background(if (state.connected) PulseAccent else Color(0xFFE0A198), CircleShape))
+                    Spacer(Modifier.width(5.dp))
                     Text(
                         if (state.connected) localized("Connected to desktop", "Подключено к компьютеру")
                         else localized("Waiting for desktop", "Ожидание компьютера"),
                         color = if (state.connected) Color(0xFFC5D6A9) else PulseMuted,
-                        fontSize = 10.sp,
-                    )
-                }
-                TextButton(
-                    onClick = {
-                        deviceNameDraft = state.deviceName
-                        renameError = null
-                        showRenameDialog = true
-                    },
-                    enabled = state.connected,
-                ) {
-                    Text(
-                        localized("Device name: {name}", "Имя устройства: {name}").replace("{name}", state.deviceName.ifBlank { localized("Phone", "Телефон") }),
-                        color = PulseMuted,
                         fontSize = 9.sp,
                     )
                 }
             }
-            IconButton(onClick = onDisconnect) {
+            IconButton(
+                onClick = {
+                    deviceNameDraft = state.deviceName
+                    renameError = null
+                    showSettings = true
+                },
+                modifier = Modifier.size(36.dp),
+            ) {
+                Icon(
+                    Icons.Filled.Settings,
+                    localized("Settings", "Настройки"),
+                    tint = if (!notificationsAllowed) Color(0xFFE7A198) else PulseMuted,
+                    modifier = Modifier.size(19.dp),
+                )
+            }
+            IconButton(onClick = onDisconnect, modifier = Modifier.size(36.dp)) {
                 Icon(Icons.Filled.Close, localized("Disconnect", "Отключиться"), tint = PulseMuted)
             }
         }
@@ -530,66 +535,26 @@ private fun HomeScreen(
                 Text(error, Modifier.padding(12.dp), color = Color(0xFFE7B0A8), fontSize = 10.sp)
             }
         }
-        if (!notificationsAllowed && !notificationsBannerDismissed) {
-            Card(
-                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
-                colors = CardDefaults.cardColors(containerColor = Color(0xFF251C19)),
-                shape = RoundedCornerShape(10.dp),
-            ) {
-                Column(Modifier.fillMaxWidth().padding(start = 13.dp, top = 8.dp, end = 6.dp, bottom = 6.dp)) {
-                    Row(verticalAlignment = Alignment.Top) {
-                        Text(
-                            localized(
-                                "Notifications are off. Allow them to get alerts when the agent finishes or asks a question.",
-                                "Уведомления выключены. Разрешите их, чтобы получать оповещения о завершении работы агента и вопросах.",
-                            ),
-                            Modifier.weight(1f),
-                            color = Color(0xFFE7B0A8),
-                            fontSize = 11.sp,
-                            lineHeight = 16.sp,
-                        )
-                        IconButton(onClick = onDismissNotificationsBanner, modifier = Modifier.size(30.dp)) {
-                            Icon(Icons.Filled.Close, localized("Dismiss", "Закрыть"), tint = PulseMuted, modifier = Modifier.size(15.dp))
-                        }
-                    }
-                    TextButton(onClick = onEnableNotifications) {
-                        Text(localized("Enable notifications", "Разрешить уведомления"), color = PulseAccent)
-                    }
-                }
-            }
-        }
-        if (!fullScreenAlertsAllowed) {
-            Card(
-                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
-                colors = CardDefaults.cardColors(containerColor = Color(0xFF251C19)),
-                shape = RoundedCornerShape(10.dp),
-            ) {
-                Column(Modifier.fillMaxWidth().padding(13.dp)) {
-                    Text(
-                        localized(
-                            "Allow full-screen alerts so session updates can wake the display.",
-                            "Разрешите полноэкранные уведомления, чтобы экран загорался при обновлениях сессий.",
-                        ),
-                        color = Color(0xFFE7B0A8),
-                        fontSize = 11.sp,
-                        lineHeight = 16.sp,
-                    )
-                    TextButton(onClick = onEnableFullScreenAlerts) {
-                        Text(localized("Enable screen wake", "Разрешить включение экрана"), color = PulseAccent)
-                    }
-                }
-            }
-        }
+
         if (!state.connected) {
             Card(
-                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
                 colors = CardDefaults.cardColors(containerColor = Color(0xFF251C19)),
                 shape = RoundedCornerShape(10.dp),
             ) {
-                Row(Modifier.padding(13.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Filled.WifiTethering, null, tint = Color(0xFFE7A198), modifier = Modifier.size(17.dp))
-                    Spacer(Modifier.width(9.dp))
-                    Text(state.message ?: localized("Reconnect your desktop to resume sync.", "Включите синхронизацию на компьютере, чтобы восстановить связь."), color = Color(0xFFE7B0A8), fontSize = 11.sp)
+                Row(Modifier.padding(start = 12.dp, top = 8.dp, end = 6.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Filled.WifiTethering, null, tint = Color(0xFFE7A198), modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        state.message ?: localized("Reconnect your desktop to resume sync.", "Включите синхронизацию на компьютере, чтобы восстановить связь."),
+                        Modifier.weight(1f),
+                        color = Color(0xFFE7B0A8),
+                        fontSize = 10.sp,
+                        lineHeight = 15.sp,
+                    )
+                    TextButton(onClick = onReconnect) {
+                        Text(localized("Reconnect", "Подключиться"), color = PulseAccent, fontSize = 10.sp)
+                    }
                 }
             }
         }
@@ -708,33 +673,88 @@ private fun HomeScreen(
             )
         }
     }
-    if (showRenameDialog) {
+    if (showSettings) {
         AlertDialog(
-            onDismissRequest = { showRenameDialog = false },
-            title = { Text(localized("Rename this device", "Переименовать устройство")) },
+            onDismissRequest = { showSettings = false },
+            title = { Text(localized("Settings", "Настройки")) },
             text = {
-                OutlinedTextField(
-                    value = deviceNameDraft,
-                    onValueChange = { deviceNameDraft = it.take(40) },
-                    label = { Text(localized("Device name", "Имя устройства")) },
-                    singleLine = true,
-                )
+                Column(Modifier.fillMaxWidth().heightIn(max = 460.dp).verticalScroll(rememberScrollState())) {
+                    Text(localized("Device name", "Имя устройства"), color = PulseMuted, fontSize = 9.sp)
+                    Spacer(Modifier.height(5.dp))
+                    OutlinedTextField(
+                        value = deviceNameDraft,
+                        onValueChange = { deviceNameDraft = it.take(40) },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        enabled = state.connected,
+                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                        TextButton(
+                            onClick = {
+                                if (onRenameDevice(deviceNameDraft.trim())) {
+                                    renameError = null
+                                } else {
+                                    renameError = renameSendError
+                                }
+                            },
+                            enabled = state.connected && deviceNameDraft.isNotBlank(),
+                        ) { Text(localized("Save name", "Сохранить имя"), color = PulseAccent, fontSize = 10.sp) }
+                    }
+                    renameError?.let {
+                        Text(it, color = Color(0xFFE7A198), fontSize = 10.sp)
+                    }
+                    HorizontalDivider(color = PulseLine, modifier = Modifier.padding(vertical = 8.dp))
+                    Text(
+                        localized("Notifications", "Уведомления"),
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        if (notificationsAllowed) localized("Enabled", "Включены")
+                        else localized("Disabled — no alerts about finished runs or questions.", "Выключены — нет оповещений о завершении и вопросах."),
+                        color = if (notificationsAllowed) Color(0xFFC5D6A9) else Color(0xFFE7B0A8),
+                        fontSize = 10.sp,
+                        lineHeight = 15.sp,
+                    )
+                    if (!notificationsAllowed) {
+                        TextButton(onClick = onEnableNotifications) {
+                            Text(localized("Enable notifications", "Разрешить уведомления"), color = PulseAccent, fontSize = 10.sp)
+                        }
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        if (fullScreenAlertsAllowed) localized("Screen wake: allowed", "Включение экрана: разрешено")
+                        else localized("Screen wake: disabled", "Включение экрана: выключено"),
+                        color = if (fullScreenAlertsAllowed) Color(0xFFC5D6A9) else PulseMuted,
+                        fontSize = 10.sp,
+                    )
+                    if (!fullScreenAlertsAllowed) {
+                        TextButton(onClick = onEnableFullScreenAlerts) {
+                            Text(localized("Allow screen wake", "Разрешить включение экрана"), color = PulseAccent, fontSize = 10.sp)
+                        }
+                    }
+                    HorizontalDivider(color = PulseLine, modifier = Modifier.padding(vertical = 8.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(localized("Updates", "Обновления"), Modifier.weight(1f), color = Color(0xFFE3E5E9), fontSize = 10.sp)
+                        TextButton(onClick = onCheckUpdate, enabled = !updateBusy) {
+                            if (updateBusy) CircularProgressIndicator(Modifier.size(13.dp), strokeWidth = 2.dp, color = PulseAccent)
+                            else Text(localized("Check", "Проверить"), color = PulseAccent, fontSize = 10.sp)
+                        }
+                        if (updateFileReady) {
+                            TextButton(onClick = onInstallUpdate) {
+                                Text(localized("Install", "Установить"), color = PulseAccent, fontSize = 10.sp)
+                            }
+                        }
+                    }
+                    updateMessage?.let {
+                        Text(it, color = Color(0xFFD8E8C1), fontSize = 9.sp, lineHeight = 14.sp)
+                    }
+                }
             },
             confirmButton = {
-                TextButton(
-                    onClick = {
-                        if (onRenameDevice(deviceNameDraft.trim())) {
-                            showRenameDialog = false
-                        } else {
-                            renameError = renameSendError
-                        }
-                    },
-                    enabled = deviceNameDraft.isNotBlank(),
-                ) { Text(localized("Save", "Сохранить"), color = PulseAccent) }
-            },
-            dismissButton = {
-                TextButton(onClick = { showRenameDialog = false }) {
-                    Text(localized("Cancel", "Отмена"), color = PulseMuted)
+                TextButton(onClick = { showSettings = false }) {
+                    Text(localized("Close", "Закрыть"), color = PulseMuted)
                 }
             },
             containerColor = PulsePanel,

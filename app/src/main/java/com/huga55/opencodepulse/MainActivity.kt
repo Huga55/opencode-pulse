@@ -65,6 +65,7 @@ class MainActivity : ComponentActivity() {
                     onEnableFullScreenAlerts = ::enableFullScreenAlerts,
                     onEnableNotifications = ::enableNotifications,
                     onDismissNotificationsBanner = ::dismissNotificationsBanner,
+                    onReconnect = ::reconnectSync,
                     onCheckUpdate = ::checkForUpdate,
                     onInstallUpdate = ::installUpdate,
                     onClearPairingError = { pairingError = null },
@@ -206,6 +207,14 @@ class MainActivity : ComponentActivity() {
             Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
         }
         startActivity(intent)
+    }
+
+    private fun reconnectSync() {
+        if (!paired) return
+        ContextCompat.startForegroundService(
+            this,
+            Intent(this, SyncService::class.java).setAction(SyncService.ACTION_RECONNECT),
+        )
     }
 
     private fun dismissNotificationsBanner() {
