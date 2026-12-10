@@ -107,6 +107,26 @@ data class CommandResult(
     val data: JSONObject? = null,
 )
 
+object DevicePreferences {
+    private const val PREFS = "device_prefs"
+    private const val NAME = "device_name"
+
+    fun name(context: Context): String? =
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(NAME, null)
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+
+    fun saveName(context: Context, name: String) {
+        val trimmed = name.trim().take(40)
+        if (trimmed.isBlank()) return
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(NAME, trimmed)
+            .apply()
+    }
+}
+
 object ModelPreferences {
     private const val PREFS = "model_choices"
     private const val FAVORITES = "favorites"

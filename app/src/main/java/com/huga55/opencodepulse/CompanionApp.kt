@@ -163,7 +163,9 @@ fun OpenCodePulseApp(
     var port by rememberSaveable { mutableStateOf("47621") }
     var code by rememberSaveable { mutableStateOf("") }
     var fingerprint by rememberSaveable { mutableStateOf("") }
-    var deviceName by rememberSaveable { mutableStateOf(Build.MODEL.ifBlank { "Android phone" }) }
+    var deviceName by rememberSaveable {
+        mutableStateOf(DevicePreferences.name(context) ?: Build.MODEL.ifBlank { "Android phone" })
+    }
     var showDisconnectPrompt by remember { mutableStateOf(false) }
 
     BackHandler {
@@ -221,7 +223,10 @@ fun OpenCodePulseApp(
                 onPort = { port = it.filter(Char::isDigit).take(5) },
                 onCode = { code = it.uppercase().filter(Char::isLetterOrDigit).take(8) },
                 onFingerprint = { fingerprint = it.uppercase().filter { char -> char in "0123456789ABCDEF" }.take(64) },
-                onDeviceName = { deviceName = it.take(40) },
+                onDeviceName = {
+                    deviceName = it.take(40)
+                    DevicePreferences.saveName(context, deviceName)
+                },
                 onScan = {
                     pairingScanError = null
                     if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
@@ -239,6 +244,7 @@ fun OpenCodePulseApp(
                         pairingScanError = invalidAddressMessage
                         return@PairingScreen
                     }
+                    DevicePreferences.saveName(context, deviceName.trim())
                     onPair(target, deviceName.trim())
                 },
                 onCheckUpdate = onCheckUpdate,
@@ -254,7 +260,11 @@ fun OpenCodePulseApp(
                 notificationsBannerDismissed = notificationsBannerDismissed,
                 onOpenSession = { project, session -> sessionSelection = project to session },
                 onDisconnect = { showDisconnectPrompt = true },
-                onRenameDevice = SyncRepository::renameDevice,
+                onRenameDevice = { name ->
+                    val renamed = SyncRepository.renameDevice(name)
+                    if (renamed) DevicePreferences.saveName(context, name)
+                    renamed
+                },
                 onEnableFullScreenAlerts = onEnableFullScreenAlerts,
                 onEnableNotifications = onEnableNotifications,
                 onDismissNotificationsBanner = onDismissNotificationsBanner,
