@@ -44,7 +44,9 @@ class SyncService : Service() {
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             handler.post {
-                if (!SyncRepository.state.value.connected && !connectInFlight) reconnectNow()
+                // Prefer the LAN endpoint after a network change (e.g. Wi-Fi at home), even if a
+                // Tailscale connection was still alive on mobile data.
+                if (!connectInFlight) reconnectNow()
             }
         }
     }
@@ -123,6 +125,7 @@ class SyncService : Service() {
         handler.removeCallbacks(reconnectTask)
         reconnectDelaySeconds = 2
         connectInFlight = false
+        endpointIndex = 0
         endpointAttempts = 0
         val previous = webSocket
         webSocket = null

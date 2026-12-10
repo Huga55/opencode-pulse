@@ -141,6 +141,7 @@ fun OpenCodePulseApp(
     var sessionSelection by remember { mutableStateOf<Pair<String, String>?>(null) }
     val context = LocalContext.current
     var scannedTarget by remember { mutableStateOf<PairingTarget?>(null) }
+    var scannedHosts by remember { mutableStateOf<List<String>>(emptyList()) }
     var pairingScanError by remember { mutableStateOf<String?>(null) }
     val cameraDeniedMessage = localized("Camera permission is needed to scan a pairing QR code.", "Для сканирования QR-кода нужен доступ к камере.")
     val invalidAddressMessage = localized("Enter a valid desktop address and port.", "Введите корректный адрес компьютера и порт.")
@@ -176,6 +177,7 @@ fun OpenCodePulseApp(
             port = target.port.toString()
             code = target.code
             fingerprint = target.fingerprint
+            scannedHosts = target.endpoints()
             scannedTarget = null
         }
     }
@@ -210,7 +212,10 @@ fun OpenCodePulseApp(
                 updateMessage = state.updateMessage,
                 updateBusy = updateBusy,
                 updateFileReady = updateFileReady,
-                onHost = { host = it },
+                onHost = {
+                    host = it
+                    scannedHosts = emptyList()
+                },
                 onPort = { port = it.filter(Char::isDigit).take(5) },
                 onCode = { code = it.uppercase().filter(Char::isLetterOrDigit).take(8) },
                 onFingerprint = { fingerprint = it.uppercase().filter { char -> char in "0123456789ABCDEF" }.take(64) },
@@ -227,7 +232,7 @@ fun OpenCodePulseApp(
                     onClearPairingError()
                     pairingScanError = null
                     val target = runCatching {
-                        PairingTarget(host.trim(), port.toInt(), code, fingerprint.filterNot(Char::isWhitespace))
+                        PairingTarget(host.trim(), port.toInt(), code, fingerprint.filterNot(Char::isWhitespace), scannedHosts)
                     }.getOrElse {
                         pairingScanError = invalidAddressMessage
                         return@PairingScreen
