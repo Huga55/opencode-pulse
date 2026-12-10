@@ -85,6 +85,7 @@ data class SyncSession(
     val createdAt: Long? = null,
     val seenAt: Long? = null,
     val historyReady: Boolean = true,
+    val historyError: String? = null,
     val status: String? = null,
     val model: String? = null,
     val lastTurn: SyncLastTurn? = null,
@@ -544,6 +545,7 @@ object SyncRepository {
                                     session.has("seenAt") && !session.isNull("seenAt") && it > 0
                                 },
                                 historyReady = if (session.has("historyReady")) session.optBoolean("historyReady", true) else true,
+                                historyError = session.optString("historyError").takeIf { it.isNotBlank() },
                                 status = session.optString("status").takeIf { it.isNotBlank() },
                                 model = parseModelName(session.optJSONObject("model")),
                                 lastTurn = parseLastTurn(session.optJSONObject("lastTurn")),
@@ -577,7 +579,7 @@ object SyncRepository {
             val oldBySession = oldProject.sessions.associateBy { it.id }
             project.copy(sessions = project.sessions.map sessionLoop@ { session ->
                 val old = oldBySession[session.id] ?: return@sessionLoop session
-                if (session.historyReady) {
+                if (session.historyReady && session.historyError == null) {
                     session.copy(
                         updatedAt = maxOf(session.updatedAt, old.updatedAt),
                         seenAt = session.seenAt ?: old.seenAt,

@@ -841,6 +841,8 @@ private fun SessionCard(
             Text(
                 if (session.messages.isEmpty() && !session.historyReady) {
                     localized("Loading history…", "Загрузка истории…")
+                } else if (session.messages.isEmpty() && session.historyError != null) {
+                    localized("History unavailable", "История недоступна")
                 } else {
                     lastAssistant?.content?.takeIf { it.isNotBlank() }
                         ?: session.messages.lastOrNull()?.content.orEmpty().ifBlank { localized("No messages yet", "Сообщений пока нет") }
@@ -1091,14 +1093,20 @@ private fun SessionScreen(
             ) {
                 if (feed.isEmpty() && session.pendingQuestions.isEmpty() && session.pendingPermissions.isEmpty()) {
                     item {
-                        if (!session.historyReady) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                        when {
+                            !session.historyReady -> Row(verticalAlignment = Alignment.CenterVertically) {
                                 CircularProgressIndicator(Modifier.size(13.dp), strokeWidth = 2.dp, color = PulseAccent)
                                 Spacer(Modifier.width(8.dp))
                                 Text(localized("Loading session history…", "Загрузка истории сессии…"), color = PulseMuted, fontSize = 12.sp)
                             }
-                        } else {
-                            Text(localized("This session has no messages yet.", "В этой сессии пока нет сообщений."), color = PulseMuted, fontSize = 12.sp)
+                            session.historyError != null -> Text(
+                                localized("Could not load session history.", "Не удалось загрузить историю сессии.")
+                                    + " " + session.historyError,
+                                color = Color(0xFFE7A198),
+                                fontSize = 11.sp,
+                                lineHeight = 16.sp,
+                            )
+                            else -> Text(localized("This session has no messages yet.", "В этой сессии пока нет сообщений."), color = PulseMuted, fontSize = 12.sp)
                         }
                     }
                 }
