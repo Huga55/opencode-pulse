@@ -31,10 +31,13 @@ class MainActivity : ComponentActivity() {
     private var updateBusy by mutableStateOf(false)
     private var fullScreenAlertsAllowed by mutableStateOf(true)
     private var notificationsAllowed by mutableStateOf(true)
+    private var notificationsBannerDismissed by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         SyncRepository.initialize(this)
+        notificationsBannerDismissed = getSharedPreferences(UI_PREFS, MODE_PRIVATE)
+            .getBoolean(NOTIFICATIONS_BANNER_DISMISSED, false)
         window.statusBarColor = android.graphics.Color.rgb(13, 15, 18)
         window.navigationBarColor = android.graphics.Color.rgb(13, 15, 18)
         setContent {
@@ -56,10 +59,12 @@ class MainActivity : ComponentActivity() {
                     updateFileReady = updateFile != null,
                     fullScreenAlertsAllowed = fullScreenAlertsAllowed,
                     notificationsAllowed = notificationsAllowed,
+                    notificationsBannerDismissed = notificationsBannerDismissed,
                     onPair = ::pairDevice,
                     onDisconnect = ::disconnect,
                     onEnableFullScreenAlerts = ::enableFullScreenAlerts,
                     onEnableNotifications = ::enableNotifications,
+                    onDismissNotificationsBanner = ::dismissNotificationsBanner,
                     onCheckUpdate = ::checkForUpdate,
                     onInstallUpdate = ::installUpdate,
                     onClearPairingError = { pairingError = null },
@@ -84,6 +89,12 @@ class MainActivity : ComponentActivity() {
         fullScreenAlertsAllowed = Build.VERSION.SDK_INT < 34 ||
             getSystemService(NotificationManager::class.java).canUseFullScreenIntent()
         notificationsAllowed = NotificationManagerCompat.from(this).areNotificationsEnabled()
+        if (notificationsAllowed && notificationsBannerDismissed) {
+            notificationsBannerDismissed = false
+            getSharedPreferences(UI_PREFS, MODE_PRIVATE).edit()
+                .putBoolean(NOTIFICATIONS_BANNER_DISMISSED, false)
+                .apply()
+        }
         if (paired) {
             ContextCompat.startForegroundService(
                 this,
@@ -197,4 +208,15 @@ class MainActivity : ComponentActivity() {
         startActivity(intent)
     }
 
+    private fun dismissNotificationsBanner() {
+        notificationsBannerDismissed = true
+        getSharedPreferences(UI_PREFS, MODE_PRIVATE).edit()
+            .putBoolean(NOTIFICATIONS_BANNER_DISMISSED, true)
+            .apply()
+    }
+
+    private companion object {
+        const val UI_PREFS = "ui_prefs"
+        const val NOTIFICATIONS_BANNER_DISMISSED = "notifications_banner_dismissed"
+    }
 }

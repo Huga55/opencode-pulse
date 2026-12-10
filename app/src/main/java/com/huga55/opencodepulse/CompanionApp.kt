@@ -127,10 +127,12 @@ fun OpenCodePulseApp(
     updateFileReady: Boolean,
     fullScreenAlertsAllowed: Boolean,
     notificationsAllowed: Boolean,
+    notificationsBannerDismissed: Boolean,
     onPair: (PairingTarget, String) -> Unit,
     onDisconnect: () -> Unit,
     onEnableFullScreenAlerts: () -> Unit,
     onEnableNotifications: () -> Unit,
+    onDismissNotificationsBanner: () -> Unit,
     onCheckUpdate: () -> Unit,
     onInstallUpdate: () -> Unit,
     onClearPairingError: () -> Unit,
@@ -242,11 +244,13 @@ fun OpenCodePulseApp(
                 updateFileReady = updateFileReady,
                 fullScreenAlertsAllowed = fullScreenAlertsAllowed,
                 notificationsAllowed = notificationsAllowed,
+                notificationsBannerDismissed = notificationsBannerDismissed,
                 onOpenSession = { project, session -> sessionSelection = project to session },
                 onDisconnect = { showDisconnectPrompt = true },
                 onRenameDevice = SyncRepository::renameDevice,
                 onEnableFullScreenAlerts = onEnableFullScreenAlerts,
                 onEnableNotifications = onEnableNotifications,
+                onDismissNotificationsBanner = onDismissNotificationsBanner,
                 onCheckUpdate = onCheckUpdate,
                 onInstallUpdate = onInstallUpdate,
             )
@@ -450,11 +454,13 @@ private fun HomeScreen(
     updateFileReady: Boolean,
     fullScreenAlertsAllowed: Boolean,
     notificationsAllowed: Boolean,
+    notificationsBannerDismissed: Boolean,
     onOpenSession: (String, String) -> Unit,
     onDisconnect: () -> Unit,
     onRenameDevice: (String) -> Boolean,
     onEnableFullScreenAlerts: () -> Unit,
     onEnableNotifications: () -> Unit,
+    onDismissNotificationsBanner: () -> Unit,
     onCheckUpdate: () -> Unit,
     onInstallUpdate: () -> Unit,
 ) {
@@ -519,22 +525,28 @@ private fun HomeScreen(
                 Text(error, Modifier.padding(12.dp), color = Color(0xFFE7B0A8), fontSize = 10.sp)
             }
         }
-        if (!notificationsAllowed) {
+        if (!notificationsAllowed && !notificationsBannerDismissed) {
             Card(
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
                 colors = CardDefaults.cardColors(containerColor = Color(0xFF251C19)),
                 shape = RoundedCornerShape(10.dp),
             ) {
-                Column(Modifier.fillMaxWidth().padding(13.dp)) {
-                    Text(
-                        localized(
-                            "Notifications are off. Allow them to get alerts when the agent finishes or asks a question.",
-                            "Уведомления выключены. Разрешите их, чтобы получать оповещения о завершении работы агента и вопросах.",
-                        ),
-                        color = Color(0xFFE7B0A8),
-                        fontSize = 11.sp,
-                        lineHeight = 16.sp,
-                    )
+                Column(Modifier.fillMaxWidth().padding(start = 13.dp, top = 8.dp, end = 6.dp, bottom = 6.dp)) {
+                    Row(verticalAlignment = Alignment.Top) {
+                        Text(
+                            localized(
+                                "Notifications are off. Allow them to get alerts when the agent finishes or asks a question.",
+                                "Уведомления выключены. Разрешите их, чтобы получать оповещения о завершении работы агента и вопросах.",
+                            ),
+                            Modifier.weight(1f),
+                            color = Color(0xFFE7B0A8),
+                            fontSize = 11.sp,
+                            lineHeight = 16.sp,
+                        )
+                        IconButton(onClick = onDismissNotificationsBanner, modifier = Modifier.size(30.dp)) {
+                            Icon(Icons.Filled.Close, localized("Dismiss", "Закрыть"), tint = PulseMuted, modifier = Modifier.size(15.dp))
+                        }
+                    }
                     TextButton(onClick = onEnableNotifications) {
                         Text(localized("Enable notifications", "Разрешить уведомления"), color = PulseAccent)
                     }
@@ -827,8 +839,12 @@ private fun SessionCard(
             }
             Spacer(Modifier.height(7.dp))
             Text(
-                lastAssistant?.content?.takeIf { it.isNotBlank() }
-                    ?: session.messages.lastOrNull()?.content.orEmpty().ifBlank { localized("No messages yet", "Сообщений пока нет") },
+                if (session.messages.isEmpty() && !session.historyReady) {
+                    localized("Loading history…", "Загрузка истории…")
+                } else {
+                    lastAssistant?.content?.takeIf { it.isNotBlank() }
+                        ?: session.messages.lastOrNull()?.content.orEmpty().ifBlank { localized("No messages yet", "Сообщений пока нет") }
+                },
                 color = PulseMuted,
                 fontSize = 10.sp,
                 lineHeight = 15.sp,
@@ -1074,7 +1090,17 @@ private fun SessionScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 if (feed.isEmpty() && session.pendingQuestions.isEmpty() && session.pendingPermissions.isEmpty()) {
-                    item { Text(localized("This session has no messages yet.", "В этой сессии пока нет сообщений."), color = PulseMuted, fontSize = 12.sp) }
+                    item {
+                        if (!session.historyReady) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                CircularProgressIndicator(Modifier.size(13.dp), strokeWidth = 2.dp, color = PulseAccent)
+                                Spacer(Modifier.width(8.dp))
+                                Text(localized("Loading session history…", "Загрузка истории сессии…"), color = PulseMuted, fontSize = 12.sp)
+                            }
+                        } else {
+                            Text(localized("This session has no messages yet.", "В этой сессии пока нет сообщений."), color = PulseMuted, fontSize = 12.sp)
+                        }
+                    }
                 }
                 items(feed, key = { it.key }) { item ->
                     when (item) {
