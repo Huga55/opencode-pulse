@@ -17,7 +17,10 @@ data class PairingCredentials(
     val fingerprint: String,
     val deviceId: String,
     val token: String,
-)
+    val hosts: List<String> = emptyList(),
+) {
+    fun endpoints(): List<String> = (listOf(host) + hosts).map(String::trim).filter(String::isNotBlank).distinct()
+}
 
 object SecureStorage {
     private const val KEY_ALIAS = "opencode-pulse-pairing-v1"
@@ -32,18 +35,31 @@ object SecureStorage {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, iv))
         val json = JSONObject(String(cipher.doFinal(encrypted), Charsets.UTF_8))
+        val hosts = buildList {
+            val array = json.optJSONArray("hosts")
+            if (array != null) {
+                for (index in 0 until array.length()) {
+                    val value = array.optString(index).trim()
+                    if (value.isNotBlank()) add(value)
+                }
+            }
+        }
         return PairingCredentials(
             host = json.getString("host"),
             port = json.getInt("port"),
             fingerprint = json.getString("fingerprint"),
             deviceId = json.getString("deviceId"),
             token = json.getString("token"),
+            hosts = hosts,
         )
     }
 
     fun save(context: Context, credentials: PairingCredentials) {
+        val hosts = org.json.JSONArray()
+        credentials.endpoints().forEach { hosts.put(it) }
         val json = JSONObject()
             .put("host", credentials.host)
+            .put("hosts", hosts)
             .put("port", credentials.port)
             .put("fingerprint", credentials.fingerprint)
             .put("deviceId", credentials.deviceId)

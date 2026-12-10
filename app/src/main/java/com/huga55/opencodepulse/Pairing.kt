@@ -19,7 +19,10 @@ data class PairingTarget(
     val port: Int,
     val code: String,
     val fingerprint: String,
-)
+    val hosts: List<String> = emptyList(),
+) {
+    fun endpoints(): List<String> = (listOf(host) + hosts).map(String::trim).filter(String::isNotBlank).distinct()
+}
 
 object PairingClient {
     fun parseQr(payload: String): PairingTarget {
@@ -30,7 +33,16 @@ object PairingClient {
         val code = json.getString("code")
         val fingerprint = json.getString("fingerprint")
         validate(host, port, code, fingerprint)
-        return PairingTarget(host, port, code, fingerprint)
+        val hosts = buildList {
+            val array = json.optJSONArray("hosts")
+            if (array != null) {
+                for (index in 0 until array.length()) {
+                    val value = array.optString(index).trim()
+                    if (value.isNotBlank()) add(value)
+                }
+            }
+        }
+        return PairingTarget(host, port, code, fingerprint, hosts)
     }
 
     suspend fun pair(target: PairingTarget, deviceName: String): PairingCredentials = withContext(Dispatchers.IO) {
@@ -41,24 +53,33 @@ object PairingClient {
             .put("deviceName", deviceName)
             .toString()
             .toRequestBody("application/json; charset=utf-8".toMediaType())
-        val request = Request.Builder()
-            .url("https://${target.host}:${target.port}/pair")
-            .post(payload)
-            .build()
-        client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                val detail = response.body?.string()?.let { JSONObject(it).optString("error") }
-                throw IllegalStateException(detail?.takeIf { it.isNotBlank() } ?: "Pairing failed (${response.code}).")
+        var lastError: Exception? = null
+        for (host in target.endpoints()) {
+            try {
+                val request = Request.Builder()
+                    .url("https://$host:${target.port}/pair")
+                    .post(payload)
+                    .build()
+                client.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        val detail = response.body?.string()?.let { JSONObject(it).optString("error") }
+                        throw IllegalStateException(detail?.takeIf { it.isNotBlank() } ?: "Pairing failed (${response.code}).")
+                    }
+                    val result = JSONObject(response.body?.string().orEmpty())
+                    return@withContext PairingCredentials(
+                        host = host,
+                        port = target.port,
+                        fingerprint = target.fingerprint,
+                        deviceId = result.getString("deviceId"),
+                        token = result.getString("token"),
+                        hosts = target.endpoints(),
+                    )
+                }
+            } catch (error: Exception) {
+                lastError = error
             }
-            val result = JSONObject(response.body?.string().orEmpty())
-            PairingCredentials(
-                host = target.host,
-                port = target.port,
-                fingerprint = target.fingerprint,
-                deviceId = result.getString("deviceId"),
-                token = result.getString("token"),
-            )
         }
+        throw lastError ?: IllegalStateException("Pairing failed.")
     }
 
     fun pinnedClient(fingerprint: String): OkHttpClient {

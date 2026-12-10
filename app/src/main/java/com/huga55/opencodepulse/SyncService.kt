@@ -36,6 +36,8 @@ class SyncService : Service() {
     private var webSocket: WebSocket? = null
     private var reconnectDelaySeconds = 2L
     private var connectInFlight = false
+    private var endpointIndex = 0
+    private var endpointAttempts = 0
     private var stopping = false
     private val notifiedInteractions = mutableSetOf<String>()
     private val reconnectTask = Runnable { connect() }
@@ -121,6 +123,7 @@ class SyncService : Service() {
         handler.removeCallbacks(reconnectTask)
         reconnectDelaySeconds = 2
         connectInFlight = false
+        endpointAttempts = 0
         val previous = webSocket
         webSocket = null
         SyncRepository.setCommandSender(null)
@@ -144,14 +147,16 @@ class SyncService : Service() {
             stopSelf()
             return
         }
-        SyncRepository.setConnected(false, "Connecting to desktop…")
+        val endpoints = credentials.endpoints()
+        val host = endpoints[endpointIndex % endpoints.size]
+        SyncRepository.setConnected(false, "Connecting to $host…")
         connectInFlight = true
         val client = PairingClient.pinnedClient(credentials.fingerprint).newBuilder()
             .pingInterval(25, TimeUnit.SECONDS)
-            .connectTimeout(10, TimeUnit.SECONDS)
+            .connectTimeout(6, TimeUnit.SECONDS)
             .build()
         val request = Request.Builder()
-            .url("wss://${credentials.host}:${credentials.port}/sync")
+            .url("wss://$host:${credentials.port}/sync")
             .header("Authorization", "Bearer ${credentials.token}")
             .build()
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
@@ -159,6 +164,7 @@ class SyncService : Service() {
                 if (this@SyncService.webSocket !== webSocket) return
                 reconnectDelaySeconds = 2
                 connectInFlight = false
+                endpointAttempts = 0
                 SyncRepository.setCommandSender { webSocket.send(it) }
                 SyncRepository.setConnected(true)
             }
@@ -201,8 +207,21 @@ class SyncService : Service() {
         SyncRepository.setConnected(false, message)
         if (stopping) return
         handler.removeCallbacks(reconnectTask)
-        handler.postDelayed(reconnectTask, reconnectDelaySeconds * 1000)
-        reconnectDelaySeconds = (reconnectDelaySeconds * 2).coerceAtMost(60)
+        val endpointCount = runCatching { SecureStorage.load(this)?.endpoints()?.size }.getOrNull() ?: 1
+        if (endpointCount > 1) {
+            endpointIndex = (endpointIndex + 1) % endpointCount
+            endpointAttempts += 1
+            if (endpointAttempts >= endpointCount) {
+                endpointAttempts = 0
+                handler.postDelayed(reconnectTask, reconnectDelaySeconds * 1000)
+                reconnectDelaySeconds = (reconnectDelaySeconds * 2).coerceAtMost(60)
+            } else {
+                handler.postDelayed(reconnectTask, 300)
+            }
+        } else {
+            handler.postDelayed(reconnectTask, reconnectDelaySeconds * 1000)
+            reconnectDelaySeconds = (reconnectDelaySeconds * 2).coerceAtMost(60)
+        }
     }
 
     private fun postSessionNotification(event: JSONObject) {
