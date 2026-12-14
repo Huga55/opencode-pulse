@@ -331,6 +331,17 @@ object SyncRepository {
         sender(payload)
     }
 
+    fun loadSession(projectName: String, sessionId: String) {
+        if (!mutableState.value.connected || sessionId.isBlank()) return
+        val payload = JSONObject()
+            .put("type", "load-session")
+            .put("requestId", java.util.UUID.randomUUID().toString())
+            .put("projectName", projectName)
+            .put("sessionId", sessionId)
+            .toString()
+        sendCommand(payload)
+    }
+
     private fun sendSeen(projectName: String, sessionId: String) {
         if (!mutableState.value.connected || sessionId.isBlank()) return
         val payload = JSONObject()

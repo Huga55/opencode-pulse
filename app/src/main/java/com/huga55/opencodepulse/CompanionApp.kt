@@ -889,7 +889,7 @@ private fun SessionCard(
             Spacer(Modifier.height(7.dp))
             Text(
                 if (session.messages.isEmpty() && !session.historyReady) {
-                    localized("Loading history…", "Загрузка истории…")
+                    localized("Open to load messages", "Откройте, чтобы загрузить сообщения")
                 } else if (session.messages.isEmpty() && session.historyError != null) {
                     localized("History unavailable", "История недоступна")
                 } else {
@@ -969,6 +969,11 @@ private fun SessionScreen(
     val running = isSessionRunning(session.status) ||
         session.messages.lastOrNull()?.let { it.role == "assistant" && it.status == "running" } == true
     val feed = remember(session.messages, isRussian) { buildSessionFeed(session.messages) }
+    LaunchedEffect(project.name, session.id) {
+        if (!session.historyReady || session.historyError != null) {
+            SyncRepository.loadSession(project.name, session.id)
+        }
+    }
 
     val voiceTextHandler by rememberUpdatedState { committed: String, partial: String ->
         if (voiceActive) {
