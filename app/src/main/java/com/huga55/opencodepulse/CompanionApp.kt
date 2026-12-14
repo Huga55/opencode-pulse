@@ -944,6 +944,7 @@ private fun SessionScreen(
     var sendBusy by remember { mutableStateOf(false) }
     var interruptBusy by remember { mutableStateOf(false) }
     var showModelPicker by remember { mutableStateOf(false) }
+    val modelListState = androidx.compose.foundation.lazy.rememberLazyListState()
     var models by remember(project.name) { mutableStateOf<List<String>>(emptyList()) }
     var modelsLoading by remember { mutableStateOf(false) }
     var modelsError by remember { mutableStateOf<String?>(null) }
@@ -1100,6 +1101,9 @@ private fun SessionScreen(
     }
     LaunchedEffect(feed.size, session.updatedAt, session.pendingQuestions.size, session.pendingPermissions.size) {
         if (autoScroll) scrollToBottom()
+    }
+    LaunchedEffect(showModelPicker, modelQuery) {
+        if (showModelPicker) modelListState.scrollToItem(0)
     }
     Column(Modifier.fillMaxSize().background(Color(0xFF0D0F12))) {
         Row(
@@ -1391,9 +1395,10 @@ private fun SessionScreen(
         val filtered = options.filter { model ->
             modelQuery.isBlank() || model.contains(modelQuery.trim(), ignoreCase = true)
         }
-        val favoriteOptions = filtered.filter { it in favoriteModels }
-        val recentOptions = filtered.filter { it in recentModels && it !in favoriteModels }
-        val otherOptions = filtered.filter { it !in favoriteModels && it !in recentModels }
+        val selectedOptions = filtered.filter { it == project.model }
+        val favoriteOptions = filtered.filter { it != project.model && it in favoriteModels }
+        val recentOptions = filtered.filter { it != project.model && it in recentModels && it !in favoriteModels }
+        val otherOptions = filtered.filter { it != project.model && it !in favoriteModels && it !in recentModels }
         AlertDialog(
             onDismissRequest = { if (!modelSaving) showModelPicker = false },
             title = { Text(localized("Choose a model", "Выбор модели")) },
@@ -1416,7 +1421,7 @@ private fun SessionScreen(
                             CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = PulseAccent)
                         }
                     } else {
-                        LazyColumn(Modifier.fillMaxWidth().heightIn(max = 360.dp)) {
+                        LazyColumn(state = modelListState, modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp)) {
                             if (filtered.isEmpty()) {
                                 item {
                                     Text(
@@ -1424,6 +1429,19 @@ private fun SessionScreen(
                                         Modifier.padding(vertical = 10.dp),
                                         color = PulseMuted,
                                         fontSize = 11.sp,
+                                    )
+                                }
+                            }
+                            if (selectedOptions.isNotEmpty()) {
+                                item { ModelSectionLabel(localized("SELECTED", "ВЫБРАННАЯ")) }
+                                items(selectedOptions) { model ->
+                                    ModelOptionRow(
+                                        model = model,
+                                        selected = true,
+                                        favorite = model in favoriteModels,
+                                        enabled = !modelSaving,
+                                        onSelect = { selectModel(model) },
+                                        onToggleFavorite = { toggleFavoriteModel(model) },
                                     )
                                 }
                             }
@@ -1454,7 +1472,7 @@ private fun SessionScreen(
                                 }
                             }
                             if (otherOptions.isNotEmpty()) {
-                                if (favoriteOptions.isNotEmpty() || recentOptions.isNotEmpty()) {
+                                if (selectedOptions.isNotEmpty() || favoriteOptions.isNotEmpty() || recentOptions.isNotEmpty()) {
                                     item { ModelSectionLabel(localized("ALL MODELS", "ВСЕ МОДЕЛИ")) }
                                 }
                                 items(otherOptions) { model ->
