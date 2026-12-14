@@ -612,6 +612,20 @@ private fun HomeScreen(
                                 if (project.model.isNotBlank()) {
                                     Text(project.model, color = PulseMuted, fontSize = 8.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
+                                if (project.runtimeState == "starting") {
+                                    Text(
+                                        if (project.runtimeMode == "sandbox") localized("Starting SBX sandbox…", "Поднимается SBX-песочница…")
+                                        else localized("Starting OpenCode server…", "Запускается сервер OpenCode…"),
+                                        color = Color(0xFF9BB5E8),
+                                        fontSize = 8.sp,
+                                    )
+                                } else if (project.runtimeState == "stopping") {
+                                    Text(
+                                        localized("Stopping idle server…", "Останавливается неактивный сервер…"),
+                                        color = PulseMuted,
+                                        fontSize = 8.sp,
+                                    )
+                                }
                             }
                             if (canManage) {
                                 IconButton(
@@ -1132,7 +1146,16 @@ private fun SessionScreen(
                             !session.historyReady -> Row(verticalAlignment = Alignment.CenterVertically) {
                                 CircularProgressIndicator(Modifier.size(13.dp), strokeWidth = 2.dp, color = PulseAccent)
                                 Spacer(Modifier.width(8.dp))
-                                Text(localized("Loading session history…", "Загрузка истории сессии…"), color = PulseMuted, fontSize = 12.sp)
+                                Text(
+                                    if (project.runtimeState == "starting") {
+                                        if (project.runtimeMode == "sandbox") localized("Starting SBX sandbox…", "Поднимается SBX-песочница…")
+                                        else localized("Starting OpenCode server…", "Запускается сервер OpenCode…")
+                                    } else {
+                                        localized("Loading session history…", "Загрузка истории сессии…")
+                                    },
+                                    color = PulseMuted,
+                                    fontSize = 12.sp,
+                                )
                             }
                             session.historyError != null -> Text(
                                 localized("Could not load session history.", "Не удалось загрузить историю сессии.")

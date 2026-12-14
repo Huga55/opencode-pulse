@@ -97,6 +97,8 @@ data class SyncSession(
 data class SyncProject(
     val name: String,
     val model: String,
+    val runtimeState: String? = null,
+    val runtimeMode: String? = null,
     val activeSessionId: String,
     val sessions: List<SyncSession>,
 )
@@ -402,7 +404,21 @@ object SyncRepository {
     private fun applyEvent(event: JSONObject) {
         val projectName = event.optString("projectName")
         val sessionId = event.optString("sessionId")
-        if (projectName.isBlank() || sessionId.isBlank()) return
+        if (projectName.isBlank()) return
+        val runtimeState = event.optString("runtimeState").takeIf { it.isNotBlank() }
+        if (runtimeState != null) {
+            synchronized(trackingLock) {
+                val current = mutableState.value
+                mutableState.value = current.copy(projects = current.projects.map { project ->
+                    if (project.name != projectName) project else project.copy(
+                        runtimeState = runtimeState,
+                        runtimeMode = event.optString("runtimeMode").takeIf { it.isNotBlank() } ?: project.runtimeMode,
+                    )
+                })
+            }
+            return
+        }
+        if (sessionId.isBlank()) return
         synchronized(trackingLock) {
             val current = mutableState.value
             val projects = sortProjects(current.projects.map { project ->
@@ -580,6 +596,8 @@ object SyncRepository {
                     SyncProject(
                         name = project.optString("name"),
                         model = project.optString("model"),
+                        runtimeState = project.optString("runtimeState").takeIf { it.isNotBlank() },
+                        runtimeMode = project.optString("runtimeMode").takeIf { it.isNotBlank() },
                         activeSessionId = project.optString("activeSessionId"),
                         sessions = sessions.sortedByDescending { it.updatedAt },
                     ),
