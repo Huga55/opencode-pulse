@@ -7,6 +7,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -491,6 +492,19 @@ private fun HomeScreen(
     var pendingDelete by remember { mutableStateOf<Pair<SyncProject, SyncSession>?>(null) }
     var deleting by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    var collapsedProjects by remember { mutableStateOf(CollapsePreferences.collapsedProjects(context)) }
+    var collapsedGroups by remember { mutableStateOf(CollapsePreferences.collapsedGroups(context)) }
+    val toggleProjectCollapsed: (String) -> Unit = { name ->
+        val next = if (name in collapsedProjects) collapsedProjects - name else collapsedProjects + name
+        collapsedProjects = next
+        CollapsePreferences.saveCollapsedProjects(context, next)
+    }
+    val toggleGroupCollapsed: (String) -> Unit = { key ->
+        val next = if (key in collapsedGroups) collapsedGroups - key else collapsedGroups + key
+        collapsedGroups = next
+        CollapsePreferences.saveCollapsedGroups(context, next)
+    }
     val renameSendError = localized("Could not send the new name to the desktop.", "Не удалось передать новое имя на компьютер.")
     val createSessionError = localized("Could not create a session.", "Не удалось создать сессию.")
     val createSessionMissingIdError = localized("The desktop created a session, but did not return its id.", "Компьютер создал сессию, но не вернул её идентификатор.")
@@ -603,80 +617,97 @@ private fun HomeScreen(
                 verticalArrangement = Arrangement.spacedBy(9.dp),
             ) {
                 state.projects.forEach { project ->
+                    val projectCollapsed = project.name in collapsedProjects
+                    val hasUnread = project.sessions.any { session ->
+                        SyncRepository.sessionKey(project.name, session.id) in state.unreadSessionKeys
+                    }
                     item(key = "project-${project.name}") {
-                        Row(Modifier.fillMaxWidth().padding(start = 4.dp, top = 9.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Filled.FolderOpen, null, tint = Color(0xFFA8B593), modifier = Modifier.size(15.dp))
-                            Spacer(Modifier.width(7.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(project.name, color = Color(0xFFB9C1AD), fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                                if (project.model.isNotBlank()) {
-                                    Text(project.model, color = PulseMuted, fontSize = 8.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                }
-                                if (project.runtimeState == "starting") {
-                                    Text(
-                                        if (project.runtimeMode == "sandbox") localized("Starting SBX sandbox…", "Поднимается SBX-песочница…")
-                                        else localized("Starting OpenCode server…", "Запускается сервер OpenCode…"),
-                                        color = Color(0xFF9BB5E8),
-                                        fontSize = 8.sp,
-                                    )
-                                } else if (project.runtimeState == "stopping") {
-                                    Text(
-                                        localized("Stopping idle server…", "Останавливается неактивный сервер…"),
-                                        color = PulseMuted,
-                                        fontSize = 8.sp,
-                                    )
-                                }
-                            }
-                            if (canManage) {
-                                IconButton(
-                                    onClick = {
-                                        if (creatingProject == null) {
-                                            createError = null
-                                            scope.launch {
-                                                creatingProject = project.name
-                                                val result = SyncRepository.createSession(project.name)
-                                                creatingProject = null
-                                                if (result.ok) {
-                                                    val sessionId = result.data?.optString("id").orEmpty()
-                                                    if (sessionId.isNotBlank()) onOpenSession(project.name, sessionId)
-                                                    else createError = createSessionMissingIdError
-                                                } else {
-                                                    createError = result.error ?: createSessionError
-                                                }
-                                            }
+                        ProjectHeader(
+                            project = project,
+                            collapsed = projectCollapsed,
+                            hasUnread = hasUnread,
+                            canManage = canManage,
+                            creating = creatingProject == project.name,
+                            onToggle = { toggleProjectCollapsed(project.name) },
+                            onCreateSession = {
+                                if (creatingProject == null) {
+                                    createError = null
+                                    scope.launch {
+                                        creatingProject = project.name
+                                        val result = SyncRepository.createSession(project.name)
+                                        creatingProject = null
+                                        if (result.ok) {
+                                            val sessionId = result.data?.optString("id").orEmpty()
+                                            if (sessionId.isNotBlank()) onOpenSession(project.name, sessionId)
+                                            else createError = createSessionMissingIdError
+                                        } else {
+                                            createError = result.error ?: createSessionError
                                         }
-                                    },
-                                    enabled = creatingProject == null,
-                                    modifier = Modifier.size(34.dp),
-                                ) {
-                                    if (creatingProject == project.name) {
-                                        CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = PulseAccent)
-                                    } else {
-                                        Icon(Icons.Filled.Add, localized("New session", "Новая сессия"), tint = PulseAccent, modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                            },
+                        )
+                    }
+                    if (!projectCollapsed) {
+                        if (project.sessions.isEmpty()) {
+                            item(key = "empty-${project.name}") {
+                                Text(
+                                    if (canManage) localized("No sessions yet · tap + to start one", "Сессий пока нет · нажмите +, чтобы создать")
+                                    else localized("No sessions yet", "Сессий пока нет"),
+                                    Modifier.padding(start = 26.dp, bottom = 8.dp),
+                                    color = PulseMuted,
+                                    fontSize = 10.sp,
+                                )
+                            }
+                        } else {
+                            val sessionGroups = groupSessions(project.sessions)
+                            sessionGroups.groups.forEach { group ->
+                                val groupKey = "${project.name}::${group.name}"
+                                val groupCollapsed = groupKey in collapsedGroups
+                                val groupUnread = group.sessions.any { session ->
+                                    SyncRepository.sessionKey(project.name, session.id) in state.unreadSessionKeys
+                                }
+                                item(key = "group-$groupKey") {
+                                    SessionGroupHeader(
+                                        name = group.name,
+                                        count = group.sessions.size,
+                                        collapsed = groupCollapsed,
+                                        unread = groupUnread,
+                                        onToggle = { toggleGroupCollapsed(groupKey) },
+                                    )
+                                }
+                                if (!groupCollapsed) {
+                                    items(group.sessions, key = { "${project.name}-${it.id}" }) { session ->
+                                        SessionCard(
+                                            project,
+                                            session,
+                                            unread = SyncRepository.sessionKey(project.name, session.id) in state.unreadSessionKeys,
+                                            canDelete = canManage && !deleting,
+                                            onDelete = { pendingDelete = project to session },
+                                        ) { onOpenSession(project.name, session.id) }
                                     }
                                 }
                             }
-                        }
-                    }
-                    if (project.sessions.isEmpty()) {
-                        item(key = "empty-${project.name}") {
-                            Text(
-                                if (canManage) localized("No sessions yet · tap + to start one", "Сессий пока нет · нажмите +, чтобы создать")
-                                else localized("No sessions yet", "Сессий пока нет"),
-                                Modifier.padding(start = 26.dp, bottom = 8.dp),
-                                color = PulseMuted,
-                                fontSize = 10.sp,
-                            )
-                        }
-                    } else {
-                        items(project.sessions, key = { "${project.name}-${it.id}" }) { session ->
-                            SessionCard(
-                                project,
-                                session,
-                                unread = SyncRepository.sessionKey(project.name, session.id) in state.unreadSessionKeys,
-                                canDelete = canManage && !deleting,
-                                onDelete = { pendingDelete = project to session },
-                            ) { onOpenSession(project.name, session.id) }
+                            if (sessionGroups.groups.isNotEmpty() && sessionGroups.ungrouped.isNotEmpty()) {
+                                item(key = "ungrouped-${project.name}") {
+                                    Text(
+                                        localized("UNGROUPED", "БЕЗ ГРУППЫ"),
+                                        Modifier.padding(start = 8.dp, top = 4.dp),
+                                        color = PulseMuted,
+                                        fontSize = 8.sp,
+                                        letterSpacing = 1.2.sp,
+                                    )
+                                }
+                            }
+                            items(sessionGroups.ungrouped, key = { "${project.name}-${it.id}" }) { session ->
+                                SessionCard(
+                                    project,
+                                    session,
+                                    unread = SyncRepository.sessionKey(project.name, session.id) in state.unreadSessionKeys,
+                                    canDelete = canManage && !deleting,
+                                    onDelete = { pendingDelete = project to session },
+                                ) { onOpenSession(project.name, session.id) }
+                            }
                         }
                     }
                 }
@@ -834,6 +865,223 @@ private fun HomeScreen(
 }
 
 @Composable
+private fun ProjectHeader(
+    project: SyncProject,
+    collapsed: Boolean,
+    hasUnread: Boolean,
+    canManage: Boolean,
+    creating: Boolean,
+    onToggle: () -> Unit,
+    onCreateSession: () -> Unit,
+) {
+    val limits = listOfNotNull(
+        project.sandboxMemory?.takeIf { it.isNotBlank() }?.let { "SBX $it" },
+        project.sandboxCpus?.takeIf { it > 0 }?.let { "$it CPU" },
+    ).joinToString(" · ")
+    val subtitle = listOfNotNull(
+        project.model.takeIf { it.isNotBlank() },
+        limits.takeIf { it.isNotBlank() },
+    ).joinToString(" · ")
+    if (collapsed) {
+        val shape = RoundedCornerShape(10.dp)
+        Row(
+            Modifier.fillMaxWidth().padding(top = 4.dp)
+                .then(
+                    if (hasUnread) Modifier.background(PulsePanel, shape).border(1.dp, PulseAccent.copy(alpha = 0.65f), shape)
+                    else Modifier,
+                ),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                Modifier.weight(1f).clickable(onClick = onToggle).padding(
+                    start = if (hasUnread) 10.dp else 4.dp,
+                    end = 4.dp,
+                    top = 8.dp,
+                    bottom = 8.dp,
+                ),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Filled.FolderOpen, null, tint = Color(0xFFA8B593), modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(7.dp))
+                Text(
+                    project.name,
+                    Modifier.weight(1f),
+                    color = Color(0xFFB9C1AD),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (project.sessions.isNotEmpty()) {
+                    Spacer(Modifier.width(6.dp))
+                    Text(project.sessions.size.toString(), color = PulseMuted, fontSize = 9.sp)
+                }
+                if (hasUnread) {
+                    Spacer(Modifier.width(7.dp))
+                    Box(Modifier.size(7.dp).background(PulseAccent, CircleShape))
+                }
+                if (project.runtimeState == "starting" || project.runtimeState == "stopping") {
+                    Spacer(Modifier.width(7.dp))
+                    CircularProgressIndicator(Modifier.size(11.dp), strokeWidth = 2.dp, color = Color(0xFF9BB5E8))
+                }
+                Spacer(Modifier.width(4.dp))
+                Icon(
+                    Icons.Filled.ExpandMore,
+                    localized("Expand project", "Развернуть проект"),
+                    tint = PulseMuted,
+                    modifier = Modifier.size(17.dp),
+                )
+            }
+            if (canManage) {
+                IconButton(onClick = onCreateSession, enabled = !creating, modifier = Modifier.size(34.dp)) {
+                    if (creating) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = PulseAccent)
+                    else Icon(Icons.Filled.Add, localized("New session", "Новая сессия"), tint = PulseAccent, modifier = Modifier.size(18.dp))
+                }
+            }
+        }
+        return
+    }
+    Row(
+        Modifier.fillMaxWidth().padding(start = 4.dp, top = 9.dp, bottom = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(
+            Modifier.weight(1f).clickable(onClick = onToggle).padding(vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(Icons.Filled.FolderOpen, null, tint = Color(0xFFA8B593), modifier = Modifier.size(15.dp))
+            Spacer(Modifier.width(7.dp))
+            Column(Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        project.name,
+                        color = Color(0xFFB9C1AD),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (hasUnread) {
+                        Spacer(Modifier.width(6.dp))
+                        Box(Modifier.size(6.dp).background(PulseAccent, CircleShape))
+                    }
+                }
+                if (subtitle.isNotBlank()) {
+                    Text(subtitle, color = PulseMuted, fontSize = 8.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                if (project.runtimeState == "starting") {
+                    Text(
+                        if (project.runtimeMode == "sandbox") localized("Starting SBX sandbox…", "Поднимается SBX-песочница…")
+                        else localized("Starting OpenCode server…", "Запускается сервер OpenCode…"),
+                        color = Color(0xFF9BB5E8),
+                        fontSize = 8.sp,
+                    )
+                } else if (project.runtimeState == "stopping") {
+                    Text(
+                        localized("Stopping idle server…", "Останавливается неактивный сервер…"),
+                        color = PulseMuted,
+                        fontSize = 8.sp,
+                    )
+                }
+            }
+            Spacer(Modifier.width(4.dp))
+            Icon(
+                Icons.Filled.ExpandLess,
+                localized("Collapse project", "Свернуть проект"),
+                tint = PulseMuted,
+                modifier = Modifier.size(17.dp),
+            )
+        }
+        if (canManage) {
+            IconButton(onClick = onCreateSession, enabled = !creating, modifier = Modifier.size(34.dp)) {
+                if (creating) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = PulseAccent)
+                else Icon(Icons.Filled.Add, localized("New session", "Новая сессия"), tint = PulseAccent, modifier = Modifier.size(18.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun SessionGroupHeader(
+    name: String,
+    count: Int,
+    collapsed: Boolean,
+    unread: Boolean,
+    onToggle: () -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().clickable(onClick = onToggle).padding(start = 8.dp, end = 6.dp, top = 6.dp, bottom = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            if (collapsed) Icons.Filled.ExpandMore else Icons.Filled.ExpandLess,
+            if (collapsed) localized("Expand group", "Развернуть группу") else localized("Collapse group", "Свернуть группу"),
+            tint = PulseMuted,
+            modifier = Modifier.size(16.dp),
+        )
+        Spacer(Modifier.width(4.dp))
+        Icon(Icons.Filled.FolderOpen, null, tint = Color(0xFF8F9BB3), modifier = Modifier.size(12.dp))
+        Spacer(Modifier.width(6.dp))
+        Text(
+            name,
+            Modifier.weight(1f),
+            color = Color(0xFFC3CBD6),
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (unread) {
+            Box(Modifier.size(6.dp).background(PulseAccent, CircleShape))
+            Spacer(Modifier.width(5.dp))
+        }
+        Text(count.toString(), color = PulseMuted, fontSize = 9.sp)
+    }
+}
+
+@Composable
+private fun ActiveSubagentsCard(subagents: List<SyncSubagent>, modifier: Modifier = Modifier) {
+    Column(
+        modifier.fillMaxWidth().background(Color(0xFF12151A), RoundedCornerShape(10.dp)).padding(horizontal = 11.dp, vertical = 9.dp),
+        verticalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        subagents.forEach { subagent ->
+            Row(verticalAlignment = Alignment.Top) {
+                CircularProgressIndicator(Modifier.size(11.dp), strokeWidth = 1.5.dp, color = Color(0xFF9BB5E8))
+                Spacer(Modifier.width(7.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        subagentPrimary(subagent),
+                        color = Color(0xFFC9D2BC),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    subagentSecondary(subagent)?.let { detail ->
+                        Text(
+                            detail,
+                            Modifier.padding(top = 1.dp),
+                            color = PulseMuted,
+                            fontSize = 9.sp,
+                            lineHeight = 13.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    if (subagent.status == "waiting") localized("Waiting", "Ждёт") else localized("Working", "Работает"),
+                    color = Color(0xFF9BB5E8),
+                    fontSize = 8.sp,
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun SessionCard(
     project: SyncProject,
     session: SyncSession,
@@ -844,6 +1092,7 @@ private fun SessionCard(
 ) {
     val lastAssistant = session.messages.lastOrNull { it.role == "assistant" }
     val effectiveStatus = session.status?.let { sessionStatusToMessageStatus(it) } ?: lastAssistant?.status
+    val activeSubagents = session.subagents.filter { it.isActive }
     val statusColor = when (effectiveStatus) {
         "running" -> Color(0xFF9BB5E8)
         "error" -> Color(0xFFE7A198)
@@ -902,15 +1151,42 @@ private fun SessionCard(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
+            if (activeSubagents.isNotEmpty()) {
+                Spacer(Modifier.height(6.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(Modifier.size(11.dp), strokeWidth = 1.5.dp, color = Color(0xFF9BB5E8))
+                    Spacer(Modifier.width(6.dp))
+                    val prefix = if (activeSubagents.size == 1) localized("Subagent: ", "Подагент: ")
+                    else localized("${activeSubagents.size} subagents: ", "Подагенты (${activeSubagents.size}): ")
+                    val more = activeSubagents.size - 2
+                    val summary = subagentPreview(activeSubagents) + if (more > 0) "  +$more" else ""
+                    Text(
+                        prefix + summary,
+                        Modifier.weight(1f),
+                        color = Color(0xFF9BB5E8),
+                        fontSize = 9.sp,
+                        lineHeight = 13.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
             Spacer(Modifier.height(6.dp))
             val created = session.createdAt?.takeIf { session.messages.isNotEmpty() }?.let {
                 localized("created {time}", "создана {time}").replace("{time}", formatDateTime(it))
             }
-            Text(
-                listOfNotNull(project.name, created, relativeTime(session.updatedAt)).joinToString("  ·  "),
-                color = Color(0xFF6F7782),
-                fontSize = 9.sp,
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    listOfNotNull(project.name, created, relativeTime(session.updatedAt)).joinToString("  ·  "),
+                    Modifier.weight(1f),
+                    color = Color(0xFF6F7782),
+                    fontSize = 9.sp,
+                )
+                session.contextUsage?.percent?.let { percent ->
+                    Spacer(Modifier.width(8.dp))
+                    ContextBadge(percent)
+                }
+            }
         }
     }
 }
@@ -970,6 +1246,11 @@ private fun SessionScreen(
     val running = isSessionRunning(session.status) ||
         session.messages.lastOrNull()?.let { it.role == "assistant" && it.status == "running" } == true
     val feed = remember(session.messages, isRussian) { buildSessionFeed(session.messages) }
+    val activeSubagents = session.subagents.filter { it.isActive }
+    val activeSubagentSummary = run {
+        val more = activeSubagents.size - 2
+        subagentPreview(activeSubagents) + if (more > 0) "  +$more" else ""
+    }
     LaunchedEffect(project.name, session.id) {
         if (!session.historyReady || session.historyError != null) {
             SyncRepository.loadSession(project.name, session.id)
@@ -1129,6 +1410,23 @@ private fun SessionScreen(
                         Icon(Icons.Filled.KeyboardArrowDown, localized("Change model", "Сменить модель"), tint = Color(0xFF9EB47A), modifier = Modifier.size(14.dp))
                     }
                 }
+                if (activeSubagents.isNotEmpty()) {
+                    Row(Modifier.padding(top = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(10.dp), strokeWidth = 1.5.dp, color = Color(0xFF9BB5E8))
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            localized("Subagents: ", "Подагенты: ") + activeSubagentSummary,
+                            color = Color(0xFF9BB5E8),
+                            fontSize = 9.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+            session.contextUsage?.percent?.let { percent ->
+                ContextBadge(percent)
+                Spacer(Modifier.width(6.dp))
             }
             Box(Modifier.size(7.dp).background(if (connected) PulseAccent else Color(0xFFE0A198), CircleShape))
             Spacer(Modifier.width(8.dp))
@@ -1142,7 +1440,14 @@ private fun SessionScreen(
             IconButton(onClick = onDisconnect) { Icon(Icons.Filled.Close, null, tint = PulseMuted) }
         }
         HorizontalDivider(color = PulseLine)
-        Box(Modifier.weight(1f).fillMaxWidth()) {
+        Column(Modifier.weight(1f).fillMaxWidth()) {
+            if (activeSubagents.isNotEmpty()) {
+                ActiveSubagentsCard(
+                    activeSubagents,
+                    Modifier.padding(start = 14.dp, end = 14.dp, top = 10.dp),
+                )
+            }
+            Box(Modifier.weight(1f).fillMaxWidth()) {
             LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxSize(),
@@ -1259,6 +1564,7 @@ private fun SessionScreen(
                 ) {
                     Icon(Icons.Filled.KeyboardArrowDown, localized("Scroll to bottom", "Прокрутить вниз"))
                 }
+            }
             }
         }
         HorizontalDivider(color = PulseLine)
@@ -2324,6 +2630,25 @@ private fun StatusPill(status: String?) {
 }
 
 @Composable
+private fun ContextBadge(percent: Int, modifier: Modifier = Modifier) {
+    Text(
+        localized("ctx $percent%", "контекст $percent%"),
+        modifier,
+        color = contextLevelColor(percent),
+        fontSize = 8.sp,
+        fontWeight = if (percent >= 30) FontWeight.SemiBold else FontWeight.Normal,
+        maxLines = 1,
+    )
+}
+
+private fun contextLevelColor(percent: Int): Color = when {
+    percent >= 80 -> Color(0xFFE7A198)
+    percent >= 60 -> Color(0xFFE8C96A)
+    percent >= 30 -> Color(0xFF8FDB55)
+    else -> Color(0xFFA9C996)
+}
+
+@Composable
 private fun EmptyState() {
     Column(
         Modifier.fillMaxSize().padding(28.dp),
@@ -2368,6 +2693,30 @@ private fun scanOptions(): ScanOptions {
         .setBeepEnabled(false)
         .setOrientationLocked(false)
 }
+
+private fun subagentPrimary(subagent: SyncSubagent): String =
+    subagent.agent?.trim()?.takeIf { it.isNotBlank() }
+        ?: subagent.title?.trim()?.takeIf { it.isNotBlank() }
+        ?: subagent.sessionId
+
+private fun subagentSecondary(subagent: SyncSubagent): String? {
+    val primary = subagentPrimary(subagent)
+    return subagent.description?.trim()?.takeIf { it.isNotBlank() }
+        ?: subagent.title?.trim()?.takeIf { it.isNotBlank() && it != primary }
+}
+
+private fun subagentPreviewLabel(subagent: SyncSubagent): String {
+    val primary = subagentPrimary(subagent)
+    val secondary = subagentSecondary(subagent)
+    return when {
+        secondary.isNullOrBlank() || secondary == primary -> primary
+        primary == subagent.sessionId -> secondary
+        else -> "$primary — $secondary"
+    }
+}
+
+private fun subagentPreview(subagents: List<SyncSubagent>): String =
+    subagents.take(2).joinToString("  ·  ") { subagentPreviewLabel(it) }
 
 @Composable
 private fun localized(english: String, russian: String): String {

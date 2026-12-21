@@ -9,6 +9,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.roundToInt
 
 data class ChatActivity(
     val id: String,
@@ -78,17 +79,48 @@ data class ChatPermission(
     val message: String?,
 )
 
+data class SyncContextUsage(
+    val used: Long,
+    val limit: Long,
+    val compactionTrigger: Long? = null,
+    val compactionCount: Int? = null,
+    val compacted: Boolean? = null,
+) {
+    val percent: Int?
+        get() = if (limit > 0) {
+            ((used.toDouble() / limit.toDouble()) * 100.0).roundToInt().coerceIn(0, 100)
+        } else null
+}
+
+data class SyncSubagent(
+    val sessionId: String,
+    val parentSessionId: String? = null,
+    val agent: String? = null,
+    val description: String? = null,
+    val title: String? = null,
+    val status: String,
+    val startedAt: Long? = null,
+    val updatedAt: Long? = null,
+    val completedAt: Long? = null,
+) {
+    val isActive: Boolean
+        get() = status == "running" || status == "waiting"
+}
+
 data class SyncSession(
     val id: String,
     val title: String,
     val updatedAt: Long,
     val createdAt: Long? = null,
+    val group: String? = null,
     val seenAt: Long? = null,
     val historyReady: Boolean = true,
     val historyError: String? = null,
     val status: String? = null,
     val model: String? = null,
     val lastTurn: SyncLastTurn? = null,
+    val contextUsage: SyncContextUsage? = null,
+    val subagents: List<SyncSubagent> = emptyList(),
     val pendingQuestions: List<ChatQuestion> = emptyList(),
     val pendingPermissions: List<ChatPermission> = emptyList(),
     val messages: List<ChatMessage>,
@@ -99,9 +131,58 @@ data class SyncProject(
     val model: String,
     val runtimeState: String? = null,
     val runtimeMode: String? = null,
+    val sandboxMemory: String? = null,
+    val sandboxCpus: Int? = null,
     val activeSessionId: String,
     val sessions: List<SyncSession>,
 )
+
+data class SyncSessionGroup(
+    val name: String,
+    val sessions: List<SyncSession>,
+)
+
+data class SyncSessionGroups(
+    val groups: List<SyncSessionGroup>,
+    val ungrouped: List<SyncSession>,
+)
+
+fun groupSessions(sessions: List<SyncSession>): SyncSessionGroups {
+    val grouped = LinkedHashMap<String, MutableList<SyncSession>>()
+    val ungrouped = mutableListOf<SyncSession>()
+    for (session in sessions.sortedByDescending { it.updatedAt }) {
+        val group = session.group?.trim().orEmpty()
+        if (group.isEmpty()) ungrouped.add(session)
+        else grouped.getOrPut(group) { mutableListOf() }.add(session)
+    }
+    return SyncSessionGroups(
+        groups = grouped.map { (name, items) -> SyncSessionGroup(name, items) },
+        ungrouped = ungrouped,
+    )
+}
+
+object CollapsePreferences {
+    private const val PREFS = "list_collapse_state"
+    private const val COLLAPSED_PROJECTS = "collapsed_projects"
+    private const val COLLAPSED_GROUPS = "collapsed_session_groups"
+
+    private fun prefs(context: Context) =
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    fun collapsedProjects(context: Context): Set<String> =
+        prefs(context).getStringSet(COLLAPSED_PROJECTS, emptySet())?.toSet() ?: emptySet()
+
+    fun saveCollapsedProjects(context: Context, keys: Set<String>) {
+        prefs(context).edit().putStringSet(COLLAPSED_PROJECTS, keys.toSet()).apply()
+    }
+
+    fun collapsedGroups(context: Context): Set<String> =
+        prefs(context).getStringSet(COLLAPSED_GROUPS, emptySet())?.toSet() ?: emptySet()
+
+    fun saveCollapsedGroups(context: Context, keys: Set<String>) {
+        prefs(context).edit().putStringSet(COLLAPSED_GROUPS, keys.toSet()).apply()
+    }
+}
 
 data class CommandResult(
     val ok: Boolean,
@@ -432,6 +513,10 @@ object SyncRepository {
         if (sessionId.isBlank()) return
         synchronized(trackingLock) {
             val current = mutableState.value
+            val hasContextUsage = event.has("contextUsage")
+            val eventContextUsage = if (hasContextUsage) parseContextUsage(event.optJSONObject("contextUsage")) else null
+            val hasSubagents = event.has("subagents") && !event.isNull("subagents")
+            val eventSubagents = if (hasSubagents) parseSubagents(event.optJSONArray("subagents")) else null
             val projects = sortProjects(current.projects.map { project ->
                 if (project.name != projectName) project else project.copy(
                     sessions = project.sessions.map sessionLoop@ { session ->
@@ -470,6 +555,8 @@ object SyncRepository {
                                     title = title,
                                     status = eventSessionStatus ?: session.status,
                                     seenAt = eventSeenAt ?: session.seenAt,
+                                    contextUsage = if (hasContextUsage) eventContextUsage else session.contextUsage,
+                                    subagents = if (hasSubagents) eventSubagents ?: emptyList() else session.subagents,
                                     pendingQuestions = questions,
                                     pendingPermissions = permissions,
                                     updatedAt = System.currentTimeMillis(),
@@ -588,6 +675,7 @@ object SyncRepository {
                                 createdAt = session.optLong("createdAt").takeIf {
                                     session.has("createdAt") && !session.isNull("createdAt") && it > 0
                                 },
+                                group = session.optString("group").takeIf { it.isNotBlank() },
                                 seenAt = session.optLong("seenAt").takeIf {
                                     session.has("seenAt") && !session.isNull("seenAt") && it > 0
                                 },
@@ -596,6 +684,8 @@ object SyncRepository {
                                 status = session.optString("status").takeIf { it.isNotBlank() },
                                 model = parseModelName(session.optJSONObject("model")),
                                 lastTurn = parseLastTurn(session.optJSONObject("lastTurn")),
+                                contextUsage = parseContextUsage(session.optJSONObject("contextUsage")),
+                                subagents = parseSubagents(session.optJSONArray("subagents")),
                                 pendingQuestions = parseQuestions(session.optJSONArray("pendingQuestions")),
                                 pendingPermissions = parsePermissions(session.optJSONArray("pendingPermissions")),
                                 messages = parseMessages(session.optJSONArray("messages")),
@@ -609,6 +699,10 @@ object SyncRepository {
                         model = project.optString("model"),
                         runtimeState = project.optString("runtimeState").takeIf { it.isNotBlank() },
                         runtimeMode = project.optString("runtimeMode").takeIf { it.isNotBlank() },
+                        sandboxMemory = project.optString("sandboxMemory").takeIf { it.isNotBlank() },
+                        sandboxCpus = project.optInt("sandboxCpus").takeIf {
+                            project.has("sandboxCpus") && !project.isNull("sandboxCpus") && it > 0
+                        },
                         activeSessionId = project.optString("activeSessionId"),
                         sessions = sessions.sortedByDescending { it.updatedAt },
                     ),
@@ -641,6 +735,8 @@ object SyncRepository {
                         status = session.status ?: old.status,
                         model = session.model ?: old.model,
                         lastTurn = session.lastTurn ?: old.lastTurn,
+                        contextUsage = session.contextUsage ?: old.contextUsage,
+                        subagents = session.subagents.ifEmpty { old.subagents },
                         pendingQuestions = session.pendingQuestions.ifEmpty { old.pendingQuestions },
                         pendingPermissions = session.pendingPermissions.ifEmpty { old.pendingPermissions },
                         messages = session.messages.ifEmpty { old.messages },
@@ -896,6 +992,53 @@ object SyncRepository {
             raw.has("durationMs") && !raw.isNull("durationMs") && it >= 0
         } ?: return null
         return SyncLastTurn(duration, raw.optString("outcome", "completed"))
+    }
+
+    private fun parseContextUsage(raw: JSONObject?): SyncContextUsage? {
+        if (raw == null) return null
+        val limit = raw.optLong("limit")
+        if (limit <= 0) return null
+        val used = raw.optLong("used").coerceAtLeast(0)
+        return SyncContextUsage(
+            used = used,
+            limit = limit,
+            compactionTrigger = raw.optLong("compactionTrigger").takeIf {
+                raw.has("compactionTrigger") && !raw.isNull("compactionTrigger") && it > 0
+            },
+            compactionCount = raw.optInt("compactionCount").takeIf {
+                raw.has("compactionCount") && !raw.isNull("compactionCount") && it >= 0
+            },
+            compacted = if (raw.has("compacted") && !raw.isNull("compacted")) raw.optBoolean("compacted") else null,
+        )
+    }
+
+    private fun parseSubagents(raw: JSONArray?): List<SyncSubagent> {
+        if (raw == null) return emptyList()
+        return buildList {
+            for (index in 0 until raw.length()) {
+                val item = raw.optJSONObject(index) ?: continue
+                val sessionId = item.optString("sessionId").takeIf { it.isNotBlank() } ?: continue
+                add(
+                    SyncSubagent(
+                        sessionId = sessionId,
+                        parentSessionId = item.optString("parentSessionId").takeIf { it.isNotBlank() },
+                        agent = item.optString("agent").takeIf { it.isNotBlank() },
+                        description = item.optString("description").takeIf { it.isNotBlank() },
+                        title = item.optString("title").takeIf { it.isNotBlank() },
+                        status = item.optString("status").takeIf { it.isNotBlank() } ?: "running",
+                        startedAt = item.optLong("startedAt").takeIf {
+                            item.has("startedAt") && !item.isNull("startedAt") && it > 0
+                        },
+                        updatedAt = item.optLong("updatedAt").takeIf {
+                            item.has("updatedAt") && !item.isNull("updatedAt") && it > 0
+                        },
+                        completedAt = item.optLong("completedAt").takeIf {
+                            item.has("completedAt") && !item.isNull("completedAt") && it > 0
+                        },
+                    ),
+                )
+            }
+        }
     }
 
     private const val READ_STATE_PREFS = "session_read_state"
