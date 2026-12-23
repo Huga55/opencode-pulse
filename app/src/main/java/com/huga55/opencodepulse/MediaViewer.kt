@@ -4,12 +4,12 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
+import android.graphics.SurfaceTexture
 import android.media.AudioAttributes
 import android.media.ExifInterface
 import android.media.MediaPlayer
 import android.net.Uri
 import android.view.Surface
-import android.view.SurfaceTexture
 import android.view.TextureView
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
