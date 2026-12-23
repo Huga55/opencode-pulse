@@ -146,7 +146,7 @@ fun OpenCodePulseApp(
 ) {
     val state by SyncRepository.state.collectAsState()
     var sessionSelection by remember { mutableStateOf<Pair<String, String>?>(null) }
-    var mediaViewer by remember { mutableStateOf<LocalMediaRef?>(null) }
+    var mediaViewer by remember { mutableStateOf<MediaViewerSelection?>(null) }
     val context = LocalContext.current
     var scannedTarget by remember { mutableStateOf<PairingTarget?>(null) }
     var scannedHosts by remember { mutableStateOf<List<String>>(emptyList()) }
@@ -325,7 +325,7 @@ fun OpenCodePulseApp(
             )
         }
         mediaViewer?.let { media ->
-            MediaViewerOverlay(ref = media, onClose = { mediaViewer = null })
+            MediaViewerOverlay(selection = media, onClose = { mediaViewer = null })
         }
     }
 }
@@ -1214,7 +1214,7 @@ private fun SessionScreen(
     commandError: String?,
     onBack: () -> Unit,
     onDisconnect: () -> Unit,
-    onOpenMedia: (LocalMediaRef) -> Unit,
+    onOpenMedia: (MediaViewerSelection) -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -1965,6 +1965,20 @@ private fun decodeMediaRef(raw: String): LocalMediaRef? = runCatching {
     )
 }.getOrNull()?.takeIf { it.projectName.isNotBlank() && it.path.isNotBlank() }
 
+private fun collectMediaRefs(raw: String, projectName: String): List<LocalMediaRef> {
+    val annotated = inlineMarkdown(raw, projectName)
+    return annotated.getStringAnnotations(MEDIA_LINK_TAG, 0, annotated.length)
+        .sortedBy { it.start }
+        .mapNotNull { decodeMediaRef(it.item) }
+}
+
+private fun collectMessageMediaRefs(message: ChatMessage, projectName: String): List<LocalMediaRef> {
+    val blockTexts = message.blocks.filterIsInstance<ChatBlock.Text>().map { it.text }.filter { it.isNotBlank() }
+    val sources = blockTexts.ifEmpty { listOf(message.content) }
+    return sources.flatMap { collectMediaRefs(it, projectName) }
+        .distinctBy { it.projectName + "\u0000" + it.path }
+}
+
 private fun AnnotatedString.Builder.appendMediaLink(
     label: String,
     ref: LocalMediaRef,
@@ -2466,7 +2480,7 @@ private fun MessageFeedRow(
     message: ChatMessage,
     block: ChatBlock?,
     projectName: String,
-    onOpenMedia: (LocalMediaRef) -> Unit,
+    onOpenMedia: (MediaViewerSelection) -> Unit,
 ) {
     val isUser = message.role == "user"
     val isError = block is ChatBlock.Error
@@ -2557,7 +2571,16 @@ private fun MessageFeedRow(
                         lineHeight = 19.sp,
                     )
                 } else {
-                    MarkdownText(displayText, projectName, onOpenMedia)
+                    val mediaItems = remember(message, projectName) { collectMessageMediaRefs(message, projectName) }
+                    MarkdownText(displayText, projectName) { ref ->
+                        val index = mediaItems.indexOfFirst { it.projectName == ref.projectName && it.path == ref.path }
+                        val selection = if (index >= 0) {
+                            MediaViewerSelection(mediaItems, index)
+                        } else {
+                            MediaViewerSelection(listOf(ref), 0)
+                        }
+                        onOpenMedia(selection)
+                    }
                 }
                 if (!isUser && showMessageMeta) {
                     elapsedMs?.let { duration ->

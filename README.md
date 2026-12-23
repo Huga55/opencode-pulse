@@ -8,9 +8,13 @@ automatically. The app does not list project files.
 
 Links to local project photos and videos in assistant replies (Markdown links,
 image links, `file://` or `ocfile://` links, and bare media paths) open an in-app
-full-screen viewer with pinch/double-tap zoom and video playback controls. Media
-is fetched only from the paired desktop over the pinned TLS connection and only
-from the selected project folder, never from arbitrary hosts or folders.
+full-screen viewer with pinch/double-tap zoom and video playback controls. When a
+message contains several media items, swipe left/right or use the side arrows to
+move between them; neighbors are preloaded from the disk cache. Media is cached
+inside the app cache with a short freshness window, a 7-day expiry and a 200 MB
+LRU cap. Media is fetched only from the paired desktop over the pinned TLS
+connection and only from the selected project folder, never from arbitrary hosts
+or folders.
 
 ## Pairing
 

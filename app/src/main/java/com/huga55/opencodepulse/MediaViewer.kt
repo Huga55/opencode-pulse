@@ -14,8 +14,13 @@ import android.view.TextureView
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculateCentroidSize
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -28,8 +33,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ChevronLeft
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -43,8 +51,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -54,6 +64,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -76,6 +87,7 @@ import org.json.JSONObject
 import java.io.File
 import java.security.MessageDigest
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private val ViewerAccent = Color(0xFFC7F36B)
@@ -88,6 +100,11 @@ data class LocalMediaRef(
     val path: String,
     val label: String,
     val kind: LocalMediaKind,
+)
+
+data class MediaViewerSelection(
+    val items: List<LocalMediaRef>,
+    val index: Int,
 )
 
 private val IMAGE_EXTENSIONS = setOf("png", "jpg", "jpeg", "gif", "webp", "bmp", "avif", "heic", "heif")
@@ -154,6 +171,12 @@ fun resolveLocalMediaReference(rawDestination: String, defaultProject: String, p
 
 object MediaClient {
     private const val CACHE_DIR = "media-viewer"
+    private const val MAX_CACHE_BYTES = 200L * 1024 * 1024
+    private const val MAX_CACHE_AGE_MS = 7L * 24 * 60 * 60 * 1000
+    private const val FRESH_CACHE_MS = 2L * 60 * 1000
+    private const val STALE_TEMP_MS = 60L * 60 * 1000
+
+    private data class CacheEntry(val key: String, val files: List<File>, val bytes: Long, val touched: Long)
 
     suspend fun fetch(
         context: Context,
@@ -161,17 +184,31 @@ object MediaClient {
         path: String,
         onProgress: (Float?) -> Unit = {},
     ): File = withContext(Dispatchers.IO) {
-        val credentials = SecureStorage.load(context.applicationContext)
-            ?: throw IllegalStateException(viewerText("This phone is not paired with a desktop.", "Телефон не подключён к компьютеру."))
         val cacheDir = File(context.applicationContext.cacheDir, CACHE_DIR).apply { mkdirs() }
         val key = sha256("$projectName\u0000$path")
+        pruneCache(cacheDir, keepKey = key)
         val target = File(cacheDir, key + extensionOf(path))
         val etagFile = File(cacheDir, "$key.etag")
-        val cachedEtag = if (target.isFile && target.length() > 0 && etagFile.isFile) {
+        val now = System.currentTimeMillis()
+        if (target.isFile && target.length() > 0 && now - target.lastModified() <= FRESH_CACHE_MS) {
+            target.setLastModified(now)
+            withContext(Dispatchers.Main) { onProgress(1f) }
+            return@withContext target
+        }
+        if (target.isFile && (target.length() == 0L || now - target.lastModified() > MAX_CACHE_AGE_MS)) {
+            target.delete()
+            etagFile.delete()
+        }
+        val hasUsableCache = target.isFile && target.length() > 0
+        val cachedEtag = if (hasUsableCache && etagFile.isFile) {
             etagFile.readText().trim().takeIf { it.isNotEmpty() }
         } else null
+        val credentials = SecureStorage.load(context.applicationContext)
+            ?: throw IllegalStateException(viewerText("This phone is not paired with a desktop.", "Телефон не подключён к компьютеру."))
         val client = PairingClient.pinnedClient(credentials.fingerprint)
         var lastError: String? = null
+        var hadHttpError = false
+        var hadNetworkError = false
         for (host in credentials.endpoints()) {
             val url = "https://$host:${credentials.port}/media".toHttpUrl().newBuilder()
                 .addQueryParameter("project", projectName)
@@ -183,7 +220,8 @@ object MediaClient {
             if (cachedEtag != null) builder.header("If-None-Match", cachedEtag)
             try {
                 client.newCall(builder.build()).execute().use { response ->
-                    if (response.code == 304 && target.isFile && target.length() > 0) {
+                    if (response.code == 304 && hasUsableCache) {
+                        target.setLastModified(System.currentTimeMillis())
                         withContext(Dispatchers.Main) { onProgress(1f) }
                         return@withContext target
                     }
@@ -191,6 +229,7 @@ object MediaClient {
                         val body = runCatching { response.body?.string() }.getOrNull().orEmpty()
                         val detail = runCatching { JSONObject(body).optString("error") }.getOrNull()?.takeIf { it.isNotBlank() }
                         val message = detail ?: "Desktop returned HTTP ${response.code}."
+                        hadHttpError = true
                         if (response.code == 401 || response.code == 403) throw IllegalStateException(message)
                         lastError = message
                         return@use
@@ -229,18 +268,64 @@ object MediaClient {
                         temp.copyTo(target, overwrite = true)
                         temp.delete()
                     }
+                    target.setLastModified(System.currentTimeMillis())
                     val newEtag = response.header("ETag")
                     if (newEtag != null) etagFile.writeText(newEtag) else etagFile.delete()
+                    pruneCache(cacheDir, keepKey = key)
                     withContext(Dispatchers.Main) { onProgress(1f) }
                     return@withContext target
                 }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
+                if (error is IllegalStateException) hadHttpError = true else hadNetworkError = true
                 lastError = error.message ?: viewerText("Could not reach the desktop.", "Не удалось связаться с компьютером.")
             }
         }
+        if (hadNetworkError && !hadHttpError && hasUsableCache) {
+            target.setLastModified(System.currentTimeMillis())
+            withContext(Dispatchers.Main) { onProgress(1f) }
+            return@withContext target
+        }
         throw IllegalStateException(lastError ?: viewerText("Could not load the media file.", "Не удалось загрузить медиафайл."))
+    }
+
+    private fun pruneCache(cacheDir: File, keepKey: String) {
+        val now = System.currentTimeMillis()
+        val files = cacheDir.listFiles()?.filter { it.isFile } ?: return
+        val groups = mutableMapOf<String, MutableList<File>>()
+        for (file in files) {
+            val name = file.name
+            if (name.endsWith(".tmp")) {
+                if (now - file.lastModified() > STALE_TEMP_MS) file.delete()
+                continue
+            }
+            val key = name.substringBefore('.')
+            if (key.length != 64) continue
+            groups.getOrPut(key) { mutableListOf() }.add(file)
+        }
+        val entries = mutableListOf<CacheEntry>()
+        var total = 0L
+        for ((key, group) in groups) {
+            val dataFiles = group.filter { !it.name.endsWith(".etag") }
+            val bytes = group.sumOf { it.length() }
+            val touched = group.maxOf { it.lastModified() }
+            val expired = dataFiles.isEmpty() || dataFiles.all { it.length() <= 0L } || now - touched > MAX_CACHE_AGE_MS
+            if (expired && key != keepKey) {
+                group.forEach { it.delete() }
+                continue
+            }
+            total += bytes
+            entries += CacheEntry(key, group, bytes, touched)
+        }
+        if (total <= MAX_CACHE_BYTES) return
+        entries.sortBy { it.touched }
+        for (entry in entries) {
+            if (total <= MAX_CACHE_BYTES) break
+            if (entry.key == keepKey) continue
+            entry.files.forEach { it.delete() }
+            total -= entry.bytes
+        }
     }
 
     suspend fun decodeImage(file: File): Bitmap = withContext(Dispatchers.IO) {
@@ -294,7 +379,12 @@ object MediaClient {
 }
 
 @Composable
-fun MediaViewerOverlay(ref: LocalMediaRef, onClose: () -> Unit) {
+fun MediaViewerOverlay(selection: MediaViewerSelection, onClose: () -> Unit) {
+    val items = selection.items
+    if (items.isEmpty()) {
+        LaunchedEffect(Unit) { onClose() }
+        return
+    }
     BackHandler(onBack = onClose)
     val context = LocalContext.current
     val view = LocalView.current
@@ -303,6 +393,11 @@ fun MediaViewerOverlay(ref: LocalMediaRef, onClose: () -> Unit) {
         view.keepScreenOn = true
         onDispose { view.keepScreenOn = previous }
     }
+    var currentIndex by remember(selection) { mutableStateOf(selection.index.coerceIn(0, items.lastIndex)) }
+    val safeIndex = currentIndex.coerceIn(0, items.lastIndex)
+    val ref = items[safeIndex]
+    val goPrevious: () -> Unit = { if (safeIndex > 0) currentIndex = safeIndex - 1 }
+    val goNext: () -> Unit = { if (safeIndex < items.lastIndex) currentIndex = safeIndex + 1 }
     var file by remember(ref.projectName, ref.path) { mutableStateOf<File?>(null) }
     var error by remember(ref.projectName, ref.path) { mutableStateOf<String?>(null) }
     var progress by remember(ref.projectName, ref.path) { mutableStateOf<Float?>(null) }
@@ -313,6 +408,16 @@ fun MediaViewerOverlay(ref: LocalMediaRef, onClose: () -> Unit) {
         progress = null
         try {
             file = MediaClient.fetch(context, ref.projectName, ref.path) { value -> progress = value }
+            for (neighborIndex in listOf(safeIndex + 1, safeIndex - 1)) {
+                val neighbor = items.getOrNull(neighborIndex) ?: continue
+                try {
+                    MediaClient.fetch(context, neighbor.projectName, neighbor.path)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Throwable) {
+                    // Preloading a neighboring item is best-effort and never blocks the viewer.
+                }
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Throwable) {
@@ -324,8 +429,46 @@ fun MediaViewerOverlay(ref: LocalMediaRef, onClose: () -> Unit) {
             when {
                 error != null -> MediaErrorState(error.orEmpty()) { reloadToken += 1 }
                 file == null -> MediaLoadingState(ref.label, progress)
-                ref.kind == LocalMediaKind.Image -> ImageMediaContent(ref, file!!)
-                else -> VideoMediaContent(ref, file!!)
+                ref.kind == LocalMediaKind.Image -> key(ref.projectName, ref.path) {
+                    ImageMediaContent(
+                        ref = ref,
+                        file = file!!,
+                        onSwipeLeft = goNext,
+                        onSwipeRight = goPrevious,
+                    )
+                }
+                else -> key(ref.projectName, ref.path) {
+                    VideoMediaContent(
+                        ref = ref,
+                        file = file!!,
+                        onSwipeLeft = goNext,
+                        onSwipeRight = goPrevious,
+                    )
+                }
+            }
+        }
+        if (items.size > 1) {
+            if (safeIndex > 0) {
+                IconButton(
+                    onClick = goPrevious,
+                    modifier = Modifier.align(Alignment.CenterStart)
+                        .padding(start = 6.dp)
+                        .size(40.dp)
+                        .background(Color(0x990D0F12), CircleShape),
+                ) {
+                    Icon(Icons.Filled.ChevronLeft, viewerText("Previous", "Предыдущее"), tint = Color.White)
+                }
+            }
+            if (safeIndex < items.lastIndex) {
+                IconButton(
+                    onClick = goNext,
+                    modifier = Modifier.align(Alignment.CenterEnd)
+                        .padding(end = 6.dp)
+                        .size(40.dp)
+                        .background(Color(0x990D0F12), CircleShape),
+                ) {
+                    Icon(Icons.Filled.ChevronRight, viewerText("Next", "Следующее"), tint = Color.White)
+                }
             }
         }
         Row(
@@ -344,6 +487,14 @@ fun MediaViewerOverlay(ref: LocalMediaRef, onClose: () -> Unit) {
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            if (items.size > 1) {
+                Text(
+                    "${safeIndex + 1} / ${items.size}",
+                    Modifier.padding(horizontal = 10.dp),
+                    color = ViewerMuted,
+                    fontSize = 11.sp,
+                )
+            }
         }
     }
 }
@@ -386,7 +537,12 @@ private fun MediaErrorState(message: String, onRetry: () -> Unit) {
 }
 
 @Composable
-private fun ImageMediaContent(ref: LocalMediaRef, file: File) {
+private fun ImageMediaContent(
+    ref: LocalMediaRef,
+    file: File,
+    onSwipeLeft: () -> Unit,
+    onSwipeRight: () -> Unit,
+) {
     var bitmap by remember(file.absolutePath) { mutableStateOf<Bitmap?>(null) }
     var decodeError by remember(file.absolutePath) { mutableStateOf<String?>(null) }
     var decodeToken by remember(file.absolutePath) { mutableStateOf(0) }
@@ -411,7 +567,11 @@ private fun ImageMediaContent(ref: LocalMediaRef, file: File) {
             ) {
                 CircularProgressIndicator(color = ViewerAccent)
             }
-            else -> ZoomableMediaBox(Modifier.fillMaxSize()) { transform ->
+            else -> ZoomableMediaBox(
+                modifier = Modifier.fillMaxSize(),
+                onSwipeLeft = onSwipeLeft,
+                onSwipeRight = onSwipeRight,
+            ) { transform ->
                 Image(
                     bitmap = image!!.asImageBitmap(),
                     contentDescription = ref.label,
@@ -436,33 +596,84 @@ private fun ImageMediaContent(ref: LocalMediaRef, file: File) {
 private fun ZoomableMediaBox(
     modifier: Modifier = Modifier,
     onTap: (() -> Unit)? = null,
+    onSwipeLeft: (() -> Unit)? = null,
+    onSwipeRight: (() -> Unit)? = null,
     content: @Composable BoxScope.(Modifier) -> Unit,
 ) {
     val scale = remember { mutableStateOf(1f) }
     val offset = remember { mutableStateOf(Offset.Zero) }
     val size = remember { mutableStateOf(IntSize.Zero) }
+    val currentSwipeLeft by rememberUpdatedState(onSwipeLeft)
+    val currentSwipeRight by rememberUpdatedState(onSwipeRight)
+    val currentTap by rememberUpdatedState(onTap)
     Box(
         modifier
             .fillMaxSize()
             .clipToBounds()
             .onSizeChanged { size.value = it }
             .pointerInput(Unit) {
-                detectTransformGestures { centroid, pan, zoom, _ ->
-                    val oldScale = scale.value
-                    val newScale = (oldScale * zoom).coerceIn(1f, 8f)
-                    val center = Offset(size.value.width / 2f, size.value.height / 2f)
-                    val factor = newScale / oldScale
-                    val rawOffset = Offset(
-                        centroid.x - center.x - (centroid.x - center.x - offset.value.x) * factor + pan.x,
-                        centroid.y - center.y - (centroid.y - center.y - offset.value.y) * factor + pan.y,
-                    )
-                    scale.value = newScale
-                    offset.value = clampZoomOffset(rawOffset, newScale, size.value)
+                val swipeThreshold = 56.dp.toPx()
+                awaitEachGesture {
+                    var accumulatedZoom = 1f
+                    var accumulatedPan = Offset.Zero
+                    var pastTouchSlop = false
+                    val touchSlop = viewConfiguration.touchSlop
+                    var multiTouch = false
+                    var transformed = false
+                    var swipePan = Offset.Zero
+                    awaitFirstDown(requireUnconsumed = false)
+                    do {
+                        val event = awaitPointerEvent()
+                        val canceled = event.changes.any { it.isConsumed }
+                        if (!canceled) {
+                            val zoomChange = event.calculateZoom()
+                            val panChange = event.calculatePan()
+                            if (event.changes.count { it.pressed } > 1) multiTouch = true
+                            if (!pastTouchSlop) {
+                                accumulatedZoom *= zoomChange
+                                accumulatedPan += panChange
+                                val centroidSize = event.calculateCentroidSize(useCurrent = false)
+                                val zoomMotion = abs(1f - accumulatedZoom) * centroidSize
+                                if (zoomMotion > touchSlop || accumulatedPan.getDistance() > touchSlop) pastTouchSlop = true
+                            }
+                            if (pastTouchSlop) {
+                                val centroid = event.calculateCentroid(useCurrent = false)
+                                val oldScale = scale.value
+                                if (zoomChange != 1f) {
+                                    val newScale = (oldScale * zoomChange).coerceIn(1f, 8f)
+                                    val center = Offset(size.value.width / 2f, size.value.height / 2f)
+                                    val factor = newScale / oldScale
+                                    val rawOffset = Offset(
+                                        centroid.x - center.x - (centroid.x - center.x - offset.value.x) * factor + panChange.x,
+                                        centroid.y - center.y - (centroid.y - center.y - offset.value.y) * factor + panChange.y,
+                                    )
+                                    scale.value = newScale
+                                    offset.value = clampZoomOffset(rawOffset, newScale, size.value)
+                                    transformed = true
+                                } else if (oldScale > 1.01f) {
+                                    offset.value = clampZoomOffset(offset.value + panChange, oldScale, size.value)
+                                    transformed = true
+                                } else if (!multiTouch) {
+                                    swipePan += panChange
+                                }
+                                event.changes.forEach { change ->
+                                    if (change.positionChanged()) change.consume()
+                                }
+                            }
+                        }
+                    } while (!canceled && event.changes.any { it.pressed })
+                    if (!transformed && !multiTouch && scale.value <= 1.01f && pastTouchSlop) {
+                        if (swipePan.x <= -swipeThreshold && abs(swipePan.x) > abs(swipePan.y)) {
+                            currentSwipeLeft?.invoke()
+                        } else if (swipePan.x >= swipeThreshold && abs(swipePan.x) > abs(swipePan.y)) {
+                            currentSwipeRight?.invoke()
+                        }
+                    }
                 }
             }
             .pointerInput(Unit) {
                 detectTapGestures(
-                    onTap = { onTap?.invoke() },
+                    onTap = { currentTap?.invoke() },
                     onDoubleTap = {
                         if (scale.value > 1.05f) {
                             scale.value = 1f
@@ -494,7 +705,12 @@ private fun clampZoomOffset(offset: Offset, scale: Float, size: IntSize): Offset
 }
 
 @Composable
-private fun VideoMediaContent(ref: LocalMediaRef, file: File) {
+private fun VideoMediaContent(
+    ref: LocalMediaRef,
+    file: File,
+    onSwipeLeft: () -> Unit,
+    onSwipeRight: () -> Unit,
+) {
     val player = remember(file.absolutePath) { MediaPlayer() }
     var surface by remember(file.absolutePath) { mutableStateOf<Surface?>(null) }
     var prepared by remember(file.absolutePath) { mutableStateOf(false) }
@@ -573,8 +789,10 @@ private fun VideoMediaContent(ref: LocalMediaRef, file: File) {
     val aspect = if (videoWidth > 0 && videoHeight > 0) videoWidth.toFloat() / videoHeight.toFloat() else 16f / 9f
     Box(Modifier.fillMaxSize()) {
         ZoomableMediaBox(
-            Modifier.fillMaxSize().padding(bottom = 64.dp),
+            modifier = Modifier.fillMaxSize().padding(bottom = 64.dp),
             onTap = { controlsVisible = !controlsVisible },
+            onSwipeLeft = onSwipeLeft,
+            onSwipeRight = onSwipeRight,
         ) { transform ->
             BoxWithConstraints(Modifier.fillMaxSize()) {
                 val containerAspect = if (maxHeight.value > 0f) maxWidth.value / maxHeight.value else 16f / 9f
