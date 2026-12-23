@@ -27,6 +27,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.ClickableText
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -92,14 +93,17 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -142,6 +146,7 @@ fun OpenCodePulseApp(
 ) {
     val state by SyncRepository.state.collectAsState()
     var sessionSelection by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var mediaViewer by remember { mutableStateOf<LocalMediaRef?>(null) }
     val context = LocalContext.current
     var scannedTarget by remember { mutableStateOf<PairingTarget?>(null) }
     var scannedHosts by remember { mutableStateOf<List<String>>(emptyList()) }
@@ -171,6 +176,7 @@ fun OpenCodePulseApp(
 
     BackHandler {
         when {
+            mediaViewer != null -> mediaViewer = null
             showDisconnectPrompt -> showDisconnectPrompt = false
             sessionSelection != null -> sessionSelection = null
         }
@@ -192,12 +198,16 @@ fun OpenCodePulseApp(
         ) {
             notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
-        if (!paired) sessionSelection = null
+        if (!paired) {
+            sessionSelection = null
+            mediaViewer = null
+        }
     }
     LaunchedEffect(sessionSelection) {
         sessionSelection?.let { (project, session) ->
             SyncRepository.setVisibleSession(project, session)
         } ?: SyncRepository.clearVisibleSession()
+        if (sessionSelection == null) mediaViewer = null
     }
 
     Box(
@@ -288,6 +298,7 @@ fun OpenCodePulseApp(
                         commandError = state.commandError,
                         onBack = { sessionSelection = null },
                         onDisconnect = { showDisconnectPrompt = true },
+                        onOpenMedia = { mediaViewer = it },
                     )
                 }
             }
@@ -312,6 +323,9 @@ fun OpenCodePulseApp(
                 titleContentColor = Color.White,
                 textContentColor = PulseMuted,
             )
+        }
+        mediaViewer?.let { media ->
+            MediaViewerOverlay(ref = media, onClose = { mediaViewer = null })
         }
     }
 }
@@ -1200,6 +1214,7 @@ private fun SessionScreen(
     commandError: String?,
     onBack: () -> Unit,
     onDisconnect: () -> Unit,
+    onOpenMedia: (LocalMediaRef) -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -1485,7 +1500,7 @@ private fun SessionScreen(
                 items(feed, key = { it.key }) { item ->
                     when (item) {
                         is SessionFeedItem.Day -> DayHeader(item.label)
-                        is SessionFeedItem.Message -> MessageFeedRow(item.message, item.block)
+                        is SessionFeedItem.Message -> MessageFeedRow(item.message, item.block, project.name, onOpenMedia)
                         is SessionFeedItem.Activity -> ActivityGroupRow(item)
                     }
                 }
@@ -1931,65 +1946,190 @@ private fun parseMarkdown(source: String): List<MarkdownBlock> {
     return blocks
 }
 
-private fun inlineMarkdown(raw: String): AnnotatedString = buildAnnotatedString {
+private const val MEDIA_LINK_TAG = "local-media"
+
+private fun encodeMediaRef(ref: LocalMediaRef): String = JSONObject()
+    .put("project", ref.projectName)
+    .put("path", ref.path)
+    .put("label", ref.label)
+    .put("kind", if (ref.kind == LocalMediaKind.Video) "video" else "image")
+    .toString()
+
+private fun decodeMediaRef(raw: String): LocalMediaRef? = runCatching {
+    val json = JSONObject(raw)
+    LocalMediaRef(
+        projectName = json.optString("project"),
+        path = json.optString("path"),
+        label = json.optString("label"),
+        kind = if (json.optString("kind") == "video") LocalMediaKind.Video else LocalMediaKind.Image,
+    )
+}.getOrNull()?.takeIf { it.projectName.isNotBlank() && it.path.isNotBlank() }
+
+private fun AnnotatedString.Builder.appendMediaLink(
+    label: String,
+    ref: LocalMediaRef,
+    prefix: String = "",
+    codeStyle: Boolean = false,
+) {
+    val start = length
+    if (prefix.isNotEmpty()) append(prefix)
+    if (codeStyle) {
+        withStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = Color(0xFF101216), color = PulseAccent, textDecoration = TextDecoration.Underline)) {
+            append(label)
+        }
+    } else {
+        withStyle(SpanStyle(color = PulseAccent, textDecoration = TextDecoration.Underline)) {
+            append(label)
+        }
+    }
+    addStringAnnotation(MEDIA_LINK_TAG, encodeMediaRef(ref), start, length)
+}
+
+private fun inlineMarkdown(raw: String, projectName: String): AnnotatedString = buildAnnotatedString {
     var index = 0
     while (index < raw.length) {
-        when {
-            raw.startsWith("`", index) -> {
-                val end = raw.indexOf('`', index + 1)
-                if (end > index) {
+        if (raw.startsWith("`", index)) {
+            val end = raw.indexOf('`', index + 1)
+            if (end > index) {
+                val content = raw.substring(index + 1, end)
+                val ref = resolveLocalMediaReference(content, projectName, content.substringAfterLast('/'))
+                if (ref != null) {
+                    appendMediaLink(content, ref, codeStyle = true)
+                } else {
                     withStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = Color(0xFF101216), color = Color(0xFFD8E8C1))) {
-                        append(raw.substring(index + 1, end))
+                        append(content)
                     }
-                    index = end + 1
-                } else {
-                    append(raw[index])
-                    index += 1
                 }
-            }
-            raw.startsWith("**", index) -> {
-                val end = raw.indexOf("**", index + 2)
-                if (end > index) {
-                    withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { append(raw.substring(index + 2, end)) }
-                    index = end + 2
-                } else {
-                    append(raw[index])
-                    index += 1
-                }
-            }
-            raw.startsWith("*", index) -> {
-                val end = raw.indexOf('*', index + 1)
-                if (end > index + 1) {
-                    withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { append(raw.substring(index + 1, end)) }
-                    index = end + 1
-                } else {
-                    append(raw[index])
-                    index += 1
-                }
-            }
-            else -> {
-                append(raw[index])
-                index += 1
+                index = end + 1
+                continue
             }
         }
+        if (raw.startsWith("**", index)) {
+            val end = raw.indexOf("**", index + 2)
+            if (end > index) {
+                withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { append(raw.substring(index + 2, end)) }
+                index = end + 2
+                continue
+            }
+        }
+        if (raw.startsWith("*", index)) {
+            val end = raw.indexOf('*', index + 1)
+            if (end > index + 1) {
+                withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { append(raw.substring(index + 1, end)) }
+                index = end + 1
+                continue
+            }
+        }
+        if (raw[index] == '[' || (raw[index] == '!' && index + 1 < raw.length && raw[index + 1] == '[')) {
+            val isImage = raw[index] == '!'
+            val open = if (isImage) index + 1 else index
+            val close = raw.indexOf(']', open + 1)
+            if (close > open && close + 1 < raw.length && raw[close + 1] == '(') {
+                var depth = 1
+                var end = close + 2
+                while (end < raw.length && depth > 0) {
+                    when (raw[end]) {
+                        '(' -> depth += 1
+                        ')' -> depth -= 1
+                        '\\' -> if (end + 1 < raw.length) end += 1
+                    }
+                    end += 1
+                }
+                if (depth == 0) {
+                    val labelRaw = raw.substring(open + 1, close)
+                    val destination = raw.substring(close + 2, end - 1)
+                    val ref = resolveLocalMediaReference(destination, projectName, labelRaw.takeIf { it.isNotBlank() })
+                    if (ref != null) {
+                        val label = labelRaw.takeIf { it.isNotBlank() } ?: ref.path.substringAfterLast('/')
+                        appendMediaLink(label, ref, prefix = if (isImage) "🖼 " else "")
+                        index = end
+                        continue
+                    }
+                }
+            }
+        }
+        val atBoundary = index == 0 || raw[index - 1].isWhitespace() || raw[index - 1] in "([{\"'«„>"
+        if (atBoundary && !raw[index].isWhitespace() && raw[index] !in "([{\"'«„>") {
+            var end = index
+            while (end < raw.length && !raw[end].isWhitespace() && raw[end] !in "<>\"'") end += 1
+            if (end > index) {
+                val token = raw.substring(index, end)
+                var trimmed = token
+                while (trimmed.isNotEmpty() && trimmed.last() in ".,;:!?)]}") trimmed = trimmed.dropLast(1)
+                if (trimmed.length >= 3) {
+                    val ref = resolveLocalMediaReference(trimmed, projectName, trimmed.substringAfterLast('/'))
+                    if (ref != null) {
+                        appendMediaLink(trimmed, ref)
+                        if (trimmed.length < token.length) append(token.substring(trimmed.length))
+                        index = end
+                        continue
+                    }
+                }
+            }
+        }
+        append(raw[index])
+        index += 1
     }
 }
 
 @Composable
-private fun MarkdownText(text: String) {
+private fun InlineMarkdownText(
+    raw: String,
+    projectName: String,
+    onOpenMedia: (LocalMediaRef) -> Unit,
+    modifier: Modifier = Modifier,
+    color: Color = Color(0xFFE1E4E8),
+    fontSize: TextUnit = 12.sp,
+    lineHeight: TextUnit = 19.sp,
+    fontWeight: FontWeight? = null,
+    fontStyle: FontStyle? = null,
+) {
+    val annotated = remember(raw, projectName) { inlineMarkdown(raw, projectName) }
+    val style = TextStyle(
+        color = color,
+        fontSize = fontSize,
+        lineHeight = lineHeight,
+        fontWeight = fontWeight,
+        fontStyle = fontStyle,
+    )
+    val hasMediaLink = remember(annotated) {
+        annotated.getStringAnnotations(MEDIA_LINK_TAG, 0, annotated.length).isNotEmpty()
+    }
+    if (!hasMediaLink) {
+        Text(annotated, modifier = modifier, style = style)
+    } else {
+        ClickableText(
+            text = annotated,
+            modifier = modifier,
+            style = style,
+            onClick = { offset ->
+                val position = offset.coerceIn(0, (annotated.length - 1).coerceAtLeast(0))
+                val item = annotated.getStringAnnotations(MEDIA_LINK_TAG, position, position + 1).firstOrNull()?.item
+                if (item != null) decodeMediaRef(item)?.let(onOpenMedia)
+            },
+        )
+    }
+}
+
+@Composable
+private fun MarkdownText(text: String, projectName: String, onOpenMedia: (LocalMediaRef) -> Unit) {
     val blocks = remember(text) { parseMarkdown(text) }
     if (blocks.isEmpty()) return
     Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
         blocks.forEach { block ->
             when (block) {
-                is MarkdownBlock.Paragraph -> Text(
-                    inlineMarkdown(block.text),
+                is MarkdownBlock.Paragraph -> InlineMarkdownText(
+                    block.text,
+                    projectName,
+                    onOpenMedia,
                     color = Color(0xFFE1E4E8),
                     fontSize = 12.sp,
                     lineHeight = 19.sp,
                 )
-                is MarkdownBlock.Heading -> Text(
-                    inlineMarkdown(block.text),
+                is MarkdownBlock.Heading -> InlineMarkdownText(
+                    block.text,
+                    projectName,
+                    onOpenMedia,
                     color = Color(0xFFE7E9ED),
                     fontSize = if (block.level <= 2) 15.sp else 13.sp,
                     fontWeight = FontWeight.Bold,
@@ -1998,16 +2138,20 @@ private fun MarkdownText(text: String) {
                 is MarkdownBlock.Bullet -> Row(verticalAlignment = Alignment.Top) {
                     Text("•", color = Color(0xFF9EB47A), fontSize = 12.sp, lineHeight = 19.sp)
                     Spacer(Modifier.width(6.dp))
-                    Text(
-                        inlineMarkdown(block.text),
+                    InlineMarkdownText(
+                        block.text,
+                        projectName,
+                        onOpenMedia,
                         Modifier.weight(1f),
                         color = Color(0xFFE1E4E8),
                         fontSize = 12.sp,
                         lineHeight = 19.sp,
                     )
                 }
-                is MarkdownBlock.Quote -> Text(
-                    inlineMarkdown(block.text),
+                is MarkdownBlock.Quote -> InlineMarkdownText(
+                    block.text,
+                    projectName,
+                    onOpenMedia,
                     Modifier.fillMaxWidth().background(Color(0xFF101216), RoundedCornerShape(7.dp)).padding(8.dp),
                     color = Color(0xFFB7BEC7),
                     fontSize = 11.sp,
@@ -2318,7 +2462,12 @@ private fun DayHeader(label: String) {
 }
 
 @Composable
-private fun MessageFeedRow(message: ChatMessage, block: ChatBlock?) {
+private fun MessageFeedRow(
+    message: ChatMessage,
+    block: ChatBlock?,
+    projectName: String,
+    onOpenMedia: (LocalMediaRef) -> Unit,
+) {
     val isUser = message.role == "user"
     val isError = block is ChatBlock.Error
     val text = when (block) {
@@ -2408,7 +2557,7 @@ private fun MessageFeedRow(message: ChatMessage, block: ChatBlock?) {
                         lineHeight = 19.sp,
                     )
                 } else {
-                    MarkdownText(displayText)
+                    MarkdownText(displayText, projectName, onOpenMedia)
                 }
                 if (!isUser && showMessageMeta) {
                     elapsedMs?.let { duration ->

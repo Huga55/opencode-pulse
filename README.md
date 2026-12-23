@@ -6,6 +6,12 @@ explicitly enables prompt access for this phone, prompts are run by the desktop.
 Optional Russian/English voice input fills an editable draft and never sends it
 automatically. The app does not list project files.
 
+Links to local project photos and videos in assistant replies (Markdown links,
+image links, `file://` or `ocfile://` links, and bare media paths) open an in-app
+full-screen viewer with pinch/double-tap zoom and video playback controls. Media
+is fetched only from the paired desktop over the pinned TLS connection and only
+from the selected project folder, never from arbitrary hosts or folders.
+
 ## Pairing
 
 1. Put the phone and desktop on the same trusted Wi-Fi network.
