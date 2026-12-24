@@ -12,7 +12,9 @@ full-screen viewer with pinch/double-tap zoom and video playback controls. When 
 message contains several media items, swipe left/right or use the side arrows to
 move between them; neighbors are preloaded from the disk cache. Media is cached
 inside the app cache with a short freshness window, a 7-day expiry and a 200 MB
-LRU cap. Slow mobile/Tailscale transfers run with sensible socket timeouts,
+LRU cap. Images load progressively: a small preview appears immediately, then
+the full-resolution original replaces it in the background without blocking
+the viewer. Slow mobile/Tailscale transfers run with sensible socket timeouts,
 prefer the last working desktop address, ask for missing byte ranges after a
 drop and resume the partial download instead of starting over. Media is fetched
 only from the paired desktop over the pinned TLS connection and only from the

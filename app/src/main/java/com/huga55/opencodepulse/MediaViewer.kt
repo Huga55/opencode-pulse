@@ -79,6 +79,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -456,6 +457,79 @@ object MediaClient {
         throw IllegalStateException(lastError ?: viewerText("Could not load the media file.", "Не удалось загрузить медиафайл."))
     }
 
+    fun freshCachedFile(context: Context, projectName: String, path: String): File? {
+        val cacheDir = File(context.applicationContext.cacheDir, CACHE_DIR)
+        val key = sha256("$projectName\u0000$path")
+        val target = File(cacheDir, key + extensionOf(path))
+        val now = System.currentTimeMillis()
+        return if (target.isFile && target.length() > 0 && now - target.lastModified() <= FRESH_CACHE_MS) {
+            target.setLastModified(now)
+            target
+        } else null
+    }
+
+    suspend fun fetchPreview(
+        context: Context,
+        projectName: String,
+        path: String,
+        maxEdge: Int = 1280,
+    ): File? = withContext(Dispatchers.IO) {
+        val cacheDir = File(context.applicationContext.cacheDir, CACHE_DIR).apply { mkdirs() }
+        val key = sha256("$projectName\u0000$path")
+        val target = File(cacheDir, "$key.preview")
+        val now = System.currentTimeMillis()
+        if (target.isFile && target.length() > 0 && now - target.lastModified() <= FRESH_CACHE_MS) {
+            target.setLastModified(now)
+            return@withContext target
+        }
+        if (target.isFile && now - target.lastModified() > MAX_CACHE_AGE_MS) target.delete()
+        val credentials = SecureStorage.load(context.applicationContext) ?: return@withContext null
+        val client = mediaClient(credentials.fingerprint).newBuilder()
+            .callTimeout(15, TimeUnit.SECONDS)
+            .build()
+        for (host in orderedEndpoints(context, credentials)) {
+            val url = "https://$host:${credentials.port}/media".toHttpUrl().newBuilder()
+                .addQueryParameter("project", projectName)
+                .addQueryParameter("path", path)
+                .addQueryParameter("preview", "1")
+                .addQueryParameter("maxEdge", maxEdge.toString())
+                .build()
+            val request = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer ${credentials.token}")
+                .build()
+            val temp = File(cacheDir, "$key.preview.tmp")
+            try {
+                client.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) return@use
+                    val body = response.body ?: return@use
+                    body.byteStream().use { input ->
+                        temp.outputStream().use { output -> input.copyTo(output, 64 * 1024) }
+                    }
+                    if (temp.length() <= 0L) {
+                        temp.delete()
+                        return@use
+                    }
+                    if (target.exists()) target.delete()
+                    if (!temp.renameTo(target)) {
+                        temp.copyTo(target, overwrite = true)
+                        temp.delete()
+                    }
+                    target.setLastModified(System.currentTimeMillis())
+                    markHostSuccess(context, credentials.deviceId, host)
+                    return@withContext target
+                }
+            } catch (cancelled: CancellationException) {
+                temp.delete()
+                throw cancelled
+            } catch (error: Exception) {
+                temp.delete()
+                markHostFailure(host)
+            }
+        }
+        null
+    }
+
     private fun pruneCache(cacheDir: File, keepKey: String) {
         val now = System.currentTimeMillis()
         val files = cacheDir.listFiles()?.filter { it.isFile } ?: return
@@ -565,15 +639,28 @@ fun MediaViewerOverlay(selection: MediaViewerSelection, onClose: () -> Unit) {
     val goPrevious: () -> Unit = { if (safeIndex > 0) currentIndex = safeIndex - 1 }
     val goNext: () -> Unit = { if (safeIndex < items.lastIndex) currentIndex = safeIndex + 1 }
     var file by remember(ref.projectName, ref.path) { mutableStateOf<File?>(null) }
+    var previewFile by remember(ref.projectName, ref.path) { mutableStateOf<File?>(null) }
     var error by remember(ref.projectName, ref.path) { mutableStateOf<String?>(null) }
     var progress by remember(ref.projectName, ref.path) { mutableStateOf<Float?>(null) }
     var reloadToken by remember(ref.projectName, ref.path) { mutableStateOf(0) }
     LaunchedEffect(ref.projectName, ref.path, reloadToken) {
         file = null
+        previewFile = null
         error = null
         progress = null
+        val freshFull = if (ref.kind == LocalMediaKind.Image) {
+            MediaClient.freshCachedFile(context, ref.projectName, ref.path)
+        } else null
+        if (freshFull != null) file = freshFull
+        val previewJob = if (ref.kind == LocalMediaKind.Image && freshFull == null) {
+            launch {
+                val preview = MediaClient.fetchPreview(context, ref.projectName, ref.path)
+                if (preview != null) previewFile = preview
+            }
+        } else null
         try {
             file = MediaClient.fetch(context, ref.projectName, ref.path) { value -> progress = value }
+            previewJob?.cancel()
             for (neighborIndex in listOf(safeIndex + 1, safeIndex - 1)) {
                 val neighbor = items.getOrNull(neighborIndex) ?: continue
                 try {
@@ -585,24 +672,40 @@ fun MediaViewerOverlay(selection: MediaViewerSelection, onClose: () -> Unit) {
                 }
             }
         } catch (cancelled: CancellationException) {
+            previewJob?.cancel()
             throw cancelled
         } catch (failure: Throwable) {
+            previewJob?.cancel()
             error = failure.message ?: viewerText("Could not load the media file.", "Не удалось загрузить медиафайл.")
         }
     }
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         Box(Modifier.fillMaxSize().padding(top = 54.dp)) {
             when {
+                ref.kind == LocalMediaKind.Image -> {
+                    if (file == null && previewFile == null) {
+                        if (error != null) {
+                            MediaErrorState(error.orEmpty()) { reloadToken += 1 }
+                        } else {
+                            MediaLoadingState(ref.label, progress)
+                        }
+                    } else {
+                        key(ref.projectName, ref.path) {
+                            ImageMediaContent(
+                                ref = ref,
+                                previewFile = previewFile,
+                                fullFile = file,
+                                fullLoading = file == null && error == null,
+                                fullError = error,
+                                onRetry = { reloadToken += 1 },
+                                onSwipeLeft = goNext,
+                                onSwipeRight = goPrevious,
+                            )
+                        }
+                    }
+                }
                 error != null -> MediaErrorState(error.orEmpty()) { reloadToken += 1 }
                 file == null -> MediaLoadingState(ref.label, progress)
-                ref.kind == LocalMediaKind.Image -> key(ref.projectName, ref.path) {
-                    ImageMediaContent(
-                        ref = ref,
-                        file = file!!,
-                        onSwipeLeft = goNext,
-                        onSwipeRight = goPrevious,
-                    )
-                }
                 else -> key(ref.projectName, ref.path) {
                     VideoMediaContent(
                         ref = ref,
@@ -705,45 +808,96 @@ private fun MediaErrorState(message: String, onRetry: () -> Unit) {
 @Composable
 private fun ImageMediaContent(
     ref: LocalMediaRef,
-    file: File,
+    previewFile: File?,
+    fullFile: File?,
+    fullLoading: Boolean,
+    fullError: String?,
+    onRetry: () -> Unit,
     onSwipeLeft: () -> Unit,
     onSwipeRight: () -> Unit,
 ) {
-    var bitmap by remember(file.absolutePath) { mutableStateOf<Bitmap?>(null) }
-    var decodeError by remember(file.absolutePath) { mutableStateOf<String?>(null) }
-    var decodeToken by remember(file.absolutePath) { mutableStateOf(0) }
-    LaunchedEffect(file.absolutePath, decodeToken) {
-        decodeError = null
+    var previewBitmap by remember(ref.projectName, ref.path) { mutableStateOf<Bitmap?>(null) }
+    var fullBitmap by remember(ref.projectName, ref.path) { mutableStateOf<Bitmap?>(null) }
+    var fullDecodeError by remember(ref.projectName, ref.path) { mutableStateOf<String?>(null) }
+    var decodeToken by remember(ref.projectName, ref.path) { mutableStateOf(0) }
+    LaunchedEffect(previewFile?.absolutePath, decodeToken) {
+        val source = previewFile ?: return@LaunchedEffect
         try {
-            bitmap = MediaClient.decodeImage(file)
+            previewBitmap = MediaClient.decodeImage(source)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            // The full-resolution download remains the primary source.
+        }
+    }
+    LaunchedEffect(fullFile?.absolutePath, decodeToken) {
+        val source = fullFile ?: return@LaunchedEffect
+        fullDecodeError = null
+        try {
+            fullBitmap = MediaClient.decodeImage(source)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Throwable) {
-            decodeError = failure.message ?: viewerText("Could not decode this image.", "Не удалось открыть это изображение.")
+            fullDecodeError = failure.message ?: viewerText("Could not decode this image.", "Не удалось открыть это изображение.")
         }
     }
-    val image = bitmap
+    val image = fullBitmap ?: previewBitmap
+    val showingPreview = previewBitmap != null && fullBitmap == null
+    val failureMessage = fullDecodeError ?: fullError
+    val fullPending = fullLoading || (fullFile != null && fullBitmap == null && failureMessage == null)
+    val retryAll: () -> Unit = {
+        decodeToken += 1
+        onRetry()
+    }
     Box(Modifier.fillMaxSize()) {
         when {
-            decodeError != null -> MediaErrorState(decodeError.orEmpty()) { decodeToken += 1 }
-            image == null -> Column(
+            image != null -> ZoomableMediaBox(
+                modifier = Modifier.fillMaxSize(),
+                onSwipeLeft = onSwipeLeft,
+                onSwipeRight = onSwipeRight,
+            ) { transform ->
+                Image(
+                    bitmap = image.asImageBitmap(),
+                    contentDescription = ref.label,
+                    modifier = Modifier.fillMaxSize().then(transform),
+                    contentScale = ContentScale.Fit,
+                )
+            }
+            failureMessage != null -> MediaErrorState(failureMessage, retryAll)
+            else -> Column(
                 Modifier.fillMaxSize(),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
             ) {
                 CircularProgressIndicator(color = ViewerAccent)
             }
-            else -> ZoomableMediaBox(
-                modifier = Modifier.fillMaxSize(),
-                onSwipeLeft = onSwipeLeft,
-                onSwipeRight = onSwipeRight,
-            ) { transform ->
-                Image(
-                    bitmap = image!!.asImageBitmap(),
-                    contentDescription = ref.label,
-                    modifier = Modifier.fillMaxSize().then(transform),
-                    contentScale = ContentScale.Fit,
-                )
+        }
+        if (image != null && showingPreview && (fullPending || failureMessage != null)) {
+            Row(
+                Modifier.align(Alignment.BottomCenter)
+                    .padding(bottom = 46.dp)
+                    .background(Color(0xB30D0F12), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (fullPending) {
+                    CircularProgressIndicator(Modifier.size(11.dp), strokeWidth = 1.5.dp, color = ViewerAccent)
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        viewerText("Loading full quality…", "Загружается полное качество…"),
+                        color = Color(0xFFB7BEC7),
+                        fontSize = 10.sp,
+                    )
+                } else {
+                    Text(
+                        viewerText("Preview · full quality failed", "Превью · полное качество не загрузилось"),
+                        color = Color(0xFFE7A198),
+                        fontSize = 10.sp,
+                    )
+                    TextButton(onClick = retryAll, modifier = Modifier.padding(start = 2.dp)) {
+                        Text(viewerText("Retry", "Повторить"), color = ViewerAccent, fontSize = 10.sp)
+                    }
+                }
             }
         }
         Text(
