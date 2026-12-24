@@ -82,11 +82,14 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -175,8 +178,80 @@ object MediaClient {
     private const val MAX_CACHE_AGE_MS = 7L * 24 * 60 * 60 * 1000
     private const val FRESH_CACHE_MS = 2L * 60 * 1000
     private const val STALE_TEMP_MS = 60L * 60 * 1000
+    private const val MAX_DOWNLOAD_ATTEMPTS = 5
+    private const val HOST_FAILURE_BACKOFF_MS = 30L * 1000
+    private const val MEDIA_PREFS = "media_client"
+    private const val RETRY_BASE_DELAY_MS = 500L
+    private const val RETRY_MAX_DELAY_MS = 4_000L
 
     private data class CacheEntry(val key: String, val files: List<File>, val bytes: Long, val touched: Long)
+    private data class ContentRange(val start: Long, val end: Long, val total: Long)
+
+    @Volatile private var clientFingerprint: String? = null
+    @Volatile private var client: OkHttpClient? = null
+    private val hostFailures = mutableMapOf<String, Long>()
+
+    @Synchronized
+    private fun mediaClient(fingerprint: String): OkHttpClient {
+        val existing = client
+        if (existing != null && clientFingerprint == fingerprint) return existing
+        val created = PairingClient.pinnedClient(fingerprint).newBuilder()
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
+            .build()
+        clientFingerprint = fingerprint
+        client = created
+        return created
+    }
+
+    private fun parseContentRange(header: String?): ContentRange? {
+        val value = header?.trim() ?: return null
+        val match = Regex("^bytes (\\d+)-(\\d+)/(\\d+|\\*)$").matchEntire(value) ?: return null
+        return ContentRange(
+            start = match.groupValues[1].toLong(),
+            end = match.groupValues[2].toLong(),
+            total = match.groupValues[3].toLongOrNull() ?: -1L,
+        )
+    }
+
+    @Synchronized
+    private fun orderedEndpoints(context: Context, credentials: PairingCredentials): List<String> {
+        val endpoints = credentials.endpoints()
+        if (endpoints.isEmpty()) return endpoints
+        val prefs = context.applicationContext.getSharedPreferences(MEDIA_PREFS, Context.MODE_PRIVATE)
+        val preferred = prefs.getString("preferred_host:${credentials.deviceId}", null)
+        val now = System.currentTimeMillis()
+        val healthy = endpoints.filter { (hostFailures[it] ?: 0L) <= now }
+        val ordered = mutableListOf<String>()
+        if (preferred != null && preferred in endpoints && (hostFailures[preferred] ?: 0L) <= now) ordered += preferred
+        ordered += healthy.filter { it != preferred }
+        ordered += endpoints.filter { it !in ordered }
+        return ordered.distinct()
+    }
+
+    @Synchronized
+    private fun markHostSuccess(context: Context, deviceId: String, host: String) {
+        hostFailures.remove(host)
+        context.applicationContext.getSharedPreferences(MEDIA_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString("preferred_host:$deviceId", host)
+            .apply()
+    }
+
+    @Synchronized
+    private fun markHostFailure(host: String) {
+        hostFailures[host] = System.currentTimeMillis() + HOST_FAILURE_BACKOFF_MS
+    }
+
+    private fun writeDownloadMeta(metaFile: File, etag: String?, total: Long, projectName: String, path: String) {
+        val json = JSONObject()
+            .put("etag", etag.orEmpty())
+            .put("total", total)
+            .put("project", projectName)
+            .put("path", path)
+        metaFile.writeText(json.toString())
+    }
 
     suspend fun fetch(
         context: Context,
@@ -189,6 +264,8 @@ object MediaClient {
         pruneCache(cacheDir, keepKey = key)
         val target = File(cacheDir, key + extensionOf(path))
         val etagFile = File(cacheDir, "$key.etag")
+        val partial = File(cacheDir, "$key.download")
+        val partialMetaFile = File(cacheDir, "$key.download.meta")
         val now = System.currentTimeMillis()
         if (target.isFile && target.length() > 0 && now - target.lastModified() <= FRESH_CACHE_MS) {
             target.setLastModified(now)
@@ -199,17 +276,56 @@ object MediaClient {
             target.delete()
             etagFile.delete()
         }
+        if (partial.isFile && now - partial.lastModified() > MAX_CACHE_AGE_MS) {
+            partial.delete()
+            partialMetaFile.delete()
+        }
         val hasUsableCache = target.isFile && target.length() > 0
         val cachedEtag = if (hasUsableCache && etagFile.isFile) {
             etagFile.readText().trim().takeIf { it.isNotEmpty() }
         } else null
         val credentials = SecureStorage.load(context.applicationContext)
             ?: throw IllegalStateException(viewerText("This phone is not paired with a desktop.", "Телефон не подключён к компьютеру."))
-        val client = PairingClient.pinnedClient(credentials.fingerprint)
+        val client = mediaClient(credentials.fingerprint)
         var lastError: String? = null
-        var hadHttpError = false
+        var fatalError: String? = null
         var hadNetworkError = false
-        for (host in credentials.endpoints()) {
+        var retryDelay = RETRY_BASE_DELAY_MS
+        var attempt = 0
+        while (attempt < MAX_DOWNLOAD_ATTEMPTS) {
+            attempt += 1
+            val endpoints = orderedEndpoints(context, credentials)
+            if (endpoints.isEmpty()) {
+                lastError = viewerText("No desktop address is available.", "Нет адреса компьютера для подключения.")
+                break
+            }
+            val host = endpoints[(attempt - 1) % endpoints.size]
+            var partialMeta = runCatching { JSONObject(partialMetaFile.readText()) }.getOrNull()
+            val partialValid = partialMeta != null &&
+                partialMeta.optString("project") == projectName &&
+                partialMeta.optString("path") == path
+            if (!partialValid && partial.exists()) {
+                partial.delete()
+                partialMetaFile.delete()
+                partialMeta = null
+            }
+            val existingBytes = if (partial.isFile && partial.length() > 0 && partialValid) partial.length() else 0L
+            var resumeEtag = if (existingBytes > 0) partialMeta?.optString("etag")?.takeIf { it.isNotBlank() } else null
+            var resumeTotal = if (existingBytes > 0) partialMeta?.optLong("total", -1L) ?: -1L else -1L
+            if (existingBytes > 0 && resumeTotal > 0 && existingBytes >= resumeTotal) {
+                if (target.exists()) target.delete()
+                if (!partial.renameTo(target)) {
+                    partial.copyTo(target, overwrite = true)
+                    partial.delete()
+                }
+                target.setLastModified(System.currentTimeMillis())
+                if (!resumeEtag.isNullOrBlank()) etagFile.writeText(resumeEtag) else etagFile.delete()
+                partialMetaFile.delete()
+                pruneCache(cacheDir, keepKey = key)
+                withContext(Dispatchers.Main) { onProgress(1f) }
+                return@withContext target
+            }
+            val resuming = existingBytes > 0 && (resumeTotal <= 0 || existingBytes < resumeTotal)
             val url = "https://$host:${credentials.port}/media".toHttpUrl().newBuilder()
                 .addQueryParameter("project", projectName)
                 .addQueryParameter("path", path)
@@ -217,60 +333,99 @@ object MediaClient {
             val builder = Request.Builder()
                 .url(url)
                 .header("Authorization", "Bearer ${credentials.token}")
-            if (cachedEtag != null) builder.header("If-None-Match", cachedEtag)
+            if (resuming) {
+                builder.header("Range", "bytes=$existingBytes-")
+                if (!resumeEtag.isNullOrBlank()) builder.header("If-Range", resumeEtag)
+            } else if (cachedEtag != null && hasUsableCache) {
+                builder.header("If-None-Match", cachedEtag)
+            }
             try {
                 client.newCall(builder.build()).execute().use { response ->
                     if (response.code == 304 && hasUsableCache) {
                         target.setLastModified(System.currentTimeMillis())
+                        markHostSuccess(context, credentials.deviceId, host)
                         withContext(Dispatchers.Main) { onProgress(1f) }
                         return@withContext target
+                    }
+                    if (response.code == 416) {
+                        partial.delete()
+                        partialMetaFile.delete()
+                        lastError = viewerText("The cached download expired. Retrying…", "Загрузка устарела. Повторяем…")
+                        markHostFailure(host)
+                        return@use
                     }
                     if (!response.isSuccessful) {
                         val body = runCatching { response.body?.string() }.getOrNull().orEmpty()
                         val detail = runCatching { JSONObject(body).optString("error") }.getOrNull()?.takeIf { it.isNotBlank() }
                         val message = detail ?: "Desktop returned HTTP ${response.code}."
-                        hadHttpError = true
-                        if (response.code == 401 || response.code == 403) throw IllegalStateException(message)
-                        lastError = message
+                        if (response.code == 401 || response.code == 403 || response.code == 404 ||
+                            response.code == 410 || response.code == 415 || response.code == 400) {
+                            fatalError = message
+                        } else {
+                            lastError = message
+                        }
                         return@use
                     }
                     val body = response.body ?: throw IllegalStateException(viewerText("The desktop returned an empty media response.", "Компьютер вернул пустой ответ с медиафайлом."))
+                    val isPartialResponse = response.code == 206
+                    val contentRange = if (isPartialResponse) parseContentRange(response.header("Content-Range")) else null
+                    if (isPartialResponse && (contentRange == null || contentRange.start != existingBytes)) {
+                        partial.delete()
+                        partialMetaFile.delete()
+                        lastError = viewerText("The partial download was out of sync. Retrying…", "Не удалось продолжить загрузку. Повторяем…")
+                        return@use
+                    }
+                    val startOffset = if (isPartialResponse) contentRange?.start ?: existingBytes else 0L
+                    val total = when {
+                        isPartialResponse && contentRange != null && contentRange.total > 0 -> contentRange.total
+                        else -> response.header("Content-Length")?.toLongOrNull() ?: body.contentLength().takeIf { it > 0 } ?: resumeTotal
+                    }
+                    val responseEtag = response.header("ETag")?.takeIf { it.isNotBlank() } ?: resumeEtag
+                    if (startOffset == 0L) partial.delete()
+                    writeDownloadMeta(partialMetaFile, responseEtag, total, projectName, path)
+                    resumeEtag = responseEtag
+                    resumeTotal = total
+                    val append = startOffset > 0 && partial.isFile
                     val length = body.contentLength()
-                    val temp = File(cacheDir, "$key.tmp")
                     var downloaded = 0L
                     var lastPercent = -1
                     body.byteStream().use { input ->
-                        temp.outputStream().use { output ->
+                        FileOutputStream(partial, append).use { output ->
                             val buffer = ByteArray(64 * 1024)
                             while (true) {
                                 val read = input.read(buffer)
                                 if (read < 0) break
                                 output.write(buffer, 0, read)
                                 downloaded += read
-                                if (length > 0) {
-                                    val percent = ((downloaded * 100) / length).toInt().coerceIn(0, 100)
+                                val written = startOffset + downloaded
+                                if (total > 0) {
+                                    val percent = ((written * 100) / total).toInt().coerceIn(0, 100)
                                     if (percent != lastPercent) {
                                         lastPercent = percent
                                         withContext(Dispatchers.Main) { onProgress(percent / 100f) }
                                     }
-                                } else {
-                                    yield()
                                 }
+                                if (downloaded % (256 * 1024) < buffer.size) yield()
                             }
                         }
                     }
-                    if (temp.length() <= 0L) {
-                        temp.delete()
+                    val completedLength = if (partial.isFile) partial.length() else 0L
+                    if (completedLength <= 0L) {
                         throw IllegalStateException(viewerText("The desktop returned an empty media file.", "Компьютер вернул пустой медиафайл."))
                     }
+                    if (total > 0 && completedLength < total) {
+                        lastError = viewerText("The connection dropped before the file finished. Continuing…", "Соединение прервалось до конца загрузки. Продолжаем…")
+                        return@use
+                    }
                     if (target.exists()) target.delete()
-                    if (!temp.renameTo(target)) {
-                        temp.copyTo(target, overwrite = true)
-                        temp.delete()
+                    if (!partial.renameTo(target)) {
+                        partial.copyTo(target, overwrite = true)
+                        partial.delete()
                     }
                     target.setLastModified(System.currentTimeMillis())
-                    val newEtag = response.header("ETag")
-                    if (newEtag != null) etagFile.writeText(newEtag) else etagFile.delete()
+                    if (!responseEtag.isNullOrBlank()) etagFile.writeText(responseEtag) else etagFile.delete()
+                    partialMetaFile.delete()
+                    markHostSuccess(context, credentials.deviceId, host)
                     pruneCache(cacheDir, keepKey = key)
                     withContext(Dispatchers.Main) { onProgress(1f) }
                     return@withContext target
@@ -278,11 +433,22 @@ object MediaClient {
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                if (error is IllegalStateException) hadHttpError = true else hadNetworkError = true
+                hadNetworkError = true
                 lastError = error.message ?: viewerText("Could not reach the desktop.", "Не удалось связаться с компьютером.")
+                markHostFailure(host)
+            }
+            if (fatalError != null) break
+            if (attempt < MAX_DOWNLOAD_ATTEMPTS) {
+                delay(retryDelay)
+                retryDelay = (retryDelay * 2).coerceAtMost(RETRY_MAX_DELAY_MS)
             }
         }
-        if (hadNetworkError && !hadHttpError && hasUsableCache) {
+        if (fatalError != null) {
+            partial.delete()
+            partialMetaFile.delete()
+            throw IllegalStateException(fatalError)
+        }
+        if (hadNetworkError && hasUsableCache) {
             target.setLastModified(System.currentTimeMillis())
             withContext(Dispatchers.Main) { onProgress(1f) }
             return@withContext target
@@ -296,8 +462,8 @@ object MediaClient {
         val groups = mutableMapOf<String, MutableList<File>>()
         for (file in files) {
             val name = file.name
-            if (name.endsWith(".tmp")) {
-                if (now - file.lastModified() > STALE_TEMP_MS) file.delete()
+            if (name.endsWith(".tmp") || name.endsWith(".download") || name.endsWith(".download.meta")) {
+                if (name.endsWith(".tmp") && now - file.lastModified() > STALE_TEMP_MS) file.delete()
                 continue
             }
             val key = name.substringBefore('.')
