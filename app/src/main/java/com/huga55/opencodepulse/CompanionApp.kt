@@ -1291,8 +1291,17 @@ private fun SessionCard(
                 }
             }
             Spacer(Modifier.height(6.dp))
+            val isRussian = LocalConfiguration.current.locales[0].language == "ru"
             val created = session.createdAt?.takeIf { session.messages.isNotEmpty() }?.let {
                 localized("created {time}", "создана {time}").replace("{time}", formatDateTime(it))
+            }
+            session.usage?.total?.takeIf { it.hasData }?.let { total ->
+                Text(
+                    formatUsageSummary(total, isRussian).orEmpty(),
+                    color = Color(0xFFB9CAA8),
+                    fontSize = 9.sp,
+                )
+                Spacer(Modifier.height(4.dp))
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
@@ -1365,7 +1374,7 @@ private fun SessionScreen(
     val renameSessionError = localized("Could not rename the session.", "Не удалось переименовать сессию.")
     val running = isSessionRunning(session.status) ||
         session.messages.lastOrNull()?.let { it.role == "assistant" && it.status == "running" } == true
-    val feed = remember(session.messages, isRussian) { buildSessionFeed(session.messages) }
+    val feed = remember(session.messages, session.tasks, isRussian) { buildSessionFeed(session.messages, session.tasks) }
     val activeSubagents = session.subagents.filter { it.isActive }
     val activeBackgroundJobs = session.backgroundJobs.filter { it.isActive }
     val activeSubagentSummary = run {
@@ -1531,6 +1540,7 @@ private fun SessionScreen(
                         Icon(Icons.Filled.KeyboardArrowDown, localized("Change model", "Сменить модель"), tint = Color(0xFF9EB47A), modifier = Modifier.size(14.dp))
                     }
                 }
+                session.usage?.let { usage -> if (usage.total.hasData) SessionUsageHeader(usage) }
                 if (activeBackgroundJobs.isNotEmpty()) {
                     Row(Modifier.padding(top = 3.dp), verticalAlignment = Alignment.CenterVertically) {
                         CircularProgressIndicator(Modifier.size(10.dp), strokeWidth = 1.5.dp, color = Color(0xFFF0C36A))
@@ -1627,6 +1637,7 @@ private fun SessionScreen(
                         is SessionFeedItem.Day -> DayHeader(item.label)
                         is SessionFeedItem.Message -> MessageFeedRow(item.message, item.block, project.name, onOpenMedia)
                         is SessionFeedItem.Activity -> ActivityGroupRow(item)
+                        is SessionFeedItem.TaskUsage -> TaskUsageRow(item.task)
                     }
                 }
                 session.pendingPermissions.forEach { permission ->
@@ -2520,27 +2531,40 @@ private sealed interface SessionFeedItem {
     data class Day(override val key: String, val label: String) : SessionFeedItem
     data class Message(override val key: String, val message: ChatMessage, val block: ChatBlock?) : SessionFeedItem
     data class Activity(override val key: String, val activities: List<ChatBlock.Activity>) : SessionFeedItem
+    data class TaskUsage(override val key: String, val task: SyncTaskUsage) : SessionFeedItem
 }
 
 /**
  * Mirrors the desktop feed: consecutive technical parts, even across assistant messages, collapse
  * into one activity group. Visible text or a user message ends the group.
  */
-private fun buildSessionFeed(messages: List<ChatMessage>): List<SessionFeedItem> {
+private fun buildSessionFeed(messages: List<ChatMessage>, tasks: List<SyncTaskUsage> = emptyList()): List<SessionFeedItem> {
     val flat = mutableListOf<SessionFeedItem>()
     val group = mutableListOf<ChatBlock.Activity>()
     var groupKey = ""
+    val taskByUserMessage = tasks.filter { it.total.hasData }.associateBy { it.id }
+    var pendingTask: SyncTaskUsage? = null
     fun flushGroup() {
         if (group.isEmpty()) return
         flat += SessionFeedItem.Activity(groupKey, group.toList())
         group.clear()
         groupKey = ""
     }
+    fun flushTask() {
+        val task = pendingTask ?: return
+        flushGroup()
+        flat += SessionFeedItem.TaskUsage("task:${task.id}", task)
+        pendingTask = null
+    }
     messages.forEachIndexed { messageIndex, message ->
         val messageKey = message.id ?: "message-$messageIndex"
         if (message.role != "assistant") {
             flushGroup()
+            if (message.role == "user") flushTask()
             flat += SessionFeedItem.Message("message:$messageKey:$messageIndex", message, null)
+            if (message.role == "user") {
+                pendingTask = message.id?.let { taskByUserMessage[it] }
+            }
             return@forEachIndexed
         }
         val blocks = message.blocks
@@ -2566,6 +2590,7 @@ private fun buildSessionFeed(messages: List<ChatMessage>): List<SessionFeedItem>
         }
     }
     flushGroup()
+    flushTask()
 
     val withDays = mutableListOf<SessionFeedItem>()
     var lastDay: LocalDate? = null
@@ -2587,6 +2612,7 @@ private fun feedTimestamp(item: SessionFeedItem): Long? = when (item) {
     is SessionFeedItem.Day -> null
     is SessionFeedItem.Message -> item.block?.createdAt ?: item.message.startedAt
     is SessionFeedItem.Activity -> item.activities.firstOrNull()?.createdAt ?: item.activities.firstOrNull()?.updatedAt
+    is SessionFeedItem.TaskUsage -> null
 }
 
 @Composable
@@ -2838,6 +2864,178 @@ private fun pluralRu(count: Int, one: String, few: String, many: String): String
         mod10 == 1 && mod100 != 11 -> one
         mod10 in 2..4 && (mod100 < 12 || mod100 > 14) -> few
         else -> many
+    }
+}
+
+private fun formatTokenCount(tokens: Long): String {
+    val value = tokens.coerceAtLeast(0)
+    return when {
+        value >= 1_000_000 -> {
+            val millions = value / 1_000_000.0
+            val text = if (value >= 10_000_000) String.format(Locale.US, "%.0f", millions)
+            else String.format(Locale.US, "%.2f", millions).trimEnd('0').trimEnd('.')
+            "${text}M"
+        }
+        value >= 1_000 -> {
+            val thousands = value / 1_000.0
+            val text = if (value >= 100_000) String.format(Locale.US, "%.0f", thousands)
+            else String.format(Locale.US, "%.1f", thousands).trimEnd('0').trimEnd('.')
+            "${text}k"
+        }
+        else -> value.toString()
+    }
+}
+
+private fun formatUsageCost(cost: Double?): String? {
+    if (cost == null || cost.isNaN() || !cost.isFinite()) return null
+    return when {
+        cost <= 0.0 -> "$0"
+        cost < 0.01 -> String.format(Locale.US, "$%.4f", cost)
+        else -> String.format(Locale.US, "$%.2f", cost)
+    }
+}
+
+private fun formatUsageSummary(usage: ChatUsage?, isRussian: Boolean): String? {
+    if (usage == null || !usage.hasData) return null
+    val tokens = formatTokenCount(usage.totalTokens)
+    val tokenText = if (isRussian) "$tokens токенов" else "$tokens tokens"
+    val cost = formatUsageCost(usage.cost)
+    return if (cost != null) "$tokenText · $cost" else tokenText
+}
+
+private fun formatUsageBreakdown(usage: ChatUsage?, isRussian: Boolean): String? {
+    if (usage == null || !usage.hasData) return null
+    val parts = mutableListOf<String>()
+    if (usage.input > 0) parts += (if (isRussian) "вход " else "in ") + formatTokenCount(usage.input)
+    if (usage.output > 0) parts += (if (isRussian) "выход " else "out ") + formatTokenCount(usage.output)
+    if (usage.reasoning > 0) parts += (if (isRussian) "рассуждения " else "reasoning ") + formatTokenCount(usage.reasoning)
+    val cache = usage.cacheRead + usage.cacheWrite
+    if (cache > 0) parts += (if (isRussian) "кэш " else "cache ") + formatTokenCount(cache)
+    return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
+}
+
+private fun taskSubagentLabel(subagent: SyncTaskSubagent): String =
+    subagent.agent?.trim()?.takeIf { it.isNotBlank() }
+        ?: subagent.title?.trim()?.takeIf { it.isNotBlank() }
+        ?: subagent.description?.trim()?.takeIf { it.isNotBlank() }
+        ?: subagent.sessionId
+
+@Composable
+private fun UsageDetailLine(
+    label: String,
+    usage: ChatUsage,
+    isRussian: Boolean,
+    nested: Boolean = false,
+    emphasis: Boolean = false,
+) {
+    if (!usage.hasData) return
+    Column(
+        Modifier.fillMaxWidth()
+            .padding(start = if (nested) 12.dp else 0.dp)
+            .padding(top = if (emphasis) 4.dp else 0.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                label,
+                Modifier.weight(1f),
+                color = if (emphasis) Color(0xFFE3E5E9) else Color(0xFFAEB8C4),
+                fontSize = 9.sp,
+                fontWeight = if (emphasis) FontWeight.SemiBold else FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                formatUsageSummary(usage, isRussian).orEmpty(),
+                color = Color(0xFFD8E8C8),
+                fontSize = 9.sp,
+                fontWeight = if (emphasis) FontWeight.SemiBold else FontWeight.Normal,
+                maxLines = 1,
+            )
+        }
+        formatUsageBreakdown(usage, isRussian)?.let { breakdown ->
+            Text(
+                breakdown,
+                color = PulseMuted,
+                fontSize = 8.sp,
+                lineHeight = 11.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun TaskUsageRow(task: SyncTaskUsage) {
+    if (!task.total.hasData) return
+    val isRussian = LocalConfiguration.current.locales[0].language == "ru"
+    var expanded by remember(task.id) { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                if (expanded) localized("Collapse task usage", "Свернуть расход задачи") else localized("Expand task usage", "Показать расход задачи"),
+                tint = PulseMuted,
+                modifier = Modifier.size(12.dp),
+            )
+            Spacer(Modifier.width(4.dp))
+            Text(
+                (if (isRussian) "Задача: " else "Task: ") + formatUsageSummary(task.total, isRussian).orEmpty(),
+                color = Color(0xFFB9CAA8),
+                fontSize = 9.sp,
+                lineHeight = 13.sp,
+            )
+        }
+        if (expanded) {
+            val subagentIds = task.subagents.map { it.sessionId }.toSet()
+            Column(
+                Modifier.fillMaxWidth().background(Color(0xFF12151A), RoundedCornerShape(8.dp)).padding(9.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                UsageDetailLine(localized("Orchestrator", "Оркестратор"), task.orchestrator, isRussian)
+                task.subagents.forEach { subagent ->
+                    UsageDetailLine(
+                        taskSubagentLabel(subagent),
+                        subagent.usage,
+                        isRussian,
+                        nested = subagent.parentSessionId?.let { it in subagentIds } == true,
+                    )
+                }
+                if (task.subagents.isNotEmpty()) {
+                    UsageDetailLine(localized("Total", "Итого"), task.total, isRussian, emphasis = true)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SessionUsageHeader(usage: SyncSessionUsage) {
+    val isRussian = LocalConfiguration.current.locales[0].language == "ru"
+    var expanded by remember { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(top = 3.dp)) {
+        Text(
+            (if (isRussian) "Сессия: " else "Session: ") +
+                formatUsageSummary(usage.total, isRussian).orEmpty() +
+                (if (isRussian) " · нажмите для деталей" else " · tap for details"),
+            color = Color(0xFFB9CAA8),
+            fontSize = 9.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (expanded) {
+            Column(
+                Modifier.fillMaxWidth().padding(top = 4.dp).background(Color(0xFF12151A), RoundedCornerShape(8.dp)).padding(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                UsageDetailLine(localized("Orchestrator", "Оркестратор"), usage.orchestrator, isRussian)
+                UsageDetailLine(localized("Subagents", "Субагенты"), usage.subagents, isRussian)
+            }
+        }
     }
 }
 

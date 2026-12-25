@@ -92,6 +92,46 @@ data class SyncContextUsage(
         } else null
 }
 
+data class ChatUsage(
+    val input: Long = 0,
+    val output: Long = 0,
+    val reasoning: Long = 0,
+    val cacheRead: Long = 0,
+    val cacheWrite: Long = 0,
+    val cost: Double? = null,
+) {
+    val totalTokens: Long
+        get() = input + output + reasoning + cacheRead + cacheWrite
+    val hasData: Boolean
+        get() = totalTokens > 0 || (cost ?: 0.0) > 0.0
+}
+
+data class SyncSessionUsage(
+    val total: ChatUsage,
+    val orchestrator: ChatUsage,
+    val subagents: ChatUsage,
+)
+
+data class SyncTaskSubagent(
+    val sessionId: String,
+    val parentSessionId: String? = null,
+    val agent: String? = null,
+    val title: String? = null,
+    val description: String? = null,
+    val status: String? = null,
+    val usage: ChatUsage = ChatUsage(),
+)
+
+data class SyncTaskUsage(
+    val id: String,
+    val prompt: String? = null,
+    val startedAt: Long? = null,
+    val completedAt: Long? = null,
+    val orchestrator: ChatUsage = ChatUsage(),
+    val subagents: List<SyncTaskSubagent> = emptyList(),
+    val total: ChatUsage = ChatUsage(),
+)
+
 data class SyncSubagent(
     val sessionId: String,
     val parentSessionId: String? = null,
@@ -102,6 +142,7 @@ data class SyncSubagent(
     val startedAt: Long? = null,
     val updatedAt: Long? = null,
     val completedAt: Long? = null,
+    val usage: ChatUsage? = null,
 ) {
     val isActive: Boolean
         get() = status == "running" || status == "waiting"
@@ -140,6 +181,8 @@ data class SyncSession(
     val model: String? = null,
     val lastTurn: SyncLastTurn? = null,
     val contextUsage: SyncContextUsage? = null,
+    val usage: SyncSessionUsage? = null,
+    val tasks: List<SyncTaskUsage> = emptyList(),
     val subagents: List<SyncSubagent> = emptyList(),
     val backgroundJobs: List<SyncBackgroundJob> = emptyList(),
     val pendingQuestions: List<ChatQuestion> = emptyList(),
@@ -536,6 +579,10 @@ object SyncRepository {
             val current = mutableState.value
             val hasContextUsage = event.has("contextUsage")
             val eventContextUsage = if (hasContextUsage) parseContextUsage(event.optJSONObject("contextUsage")) else null
+            val hasUsage = event.has("usage") && !event.isNull("usage")
+            val eventUsage = if (hasUsage) parseSessionUsage(event.optJSONObject("usage")) else null
+            val hasTasks = event.has("tasks") && !event.isNull("tasks")
+            val eventTasks = if (hasTasks) parseTasks(event.optJSONArray("tasks")) else null
             val hasSubagents = event.has("subagents") && !event.isNull("subagents")
             val eventSubagents = if (hasSubagents) parseSubagents(event.optJSONArray("subagents")) else null
             val hasBackgroundJobs = event.has("backgroundJobs") && !event.isNull("backgroundJobs")
@@ -579,6 +626,8 @@ object SyncRepository {
                                     status = eventSessionStatus ?: session.status,
                                     seenAt = eventSeenAt ?: session.seenAt,
                                     contextUsage = if (hasContextUsage) eventContextUsage else session.contextUsage,
+                                    usage = if (hasUsage) eventUsage else session.usage,
+                                    tasks = if (hasTasks) eventTasks ?: emptyList() else session.tasks,
                                     subagents = if (hasSubagents) eventSubagents ?: emptyList() else session.subagents,
                                     backgroundJobs = if (hasBackgroundJobs) eventBackgroundJobs ?: emptyList() else session.backgroundJobs,
                                     pendingQuestions = questions,
@@ -666,6 +715,8 @@ object SyncRepository {
                                 title = title,
                                 status = eventSessionStatus ?: session.status,
                                 seenAt = eventSeenAt ?: if (seenNow) updatedAt else session.seenAt,
+                                usage = if (hasUsage) eventUsage else session.usage,
+                                tasks = if (hasTasks) eventTasks ?: emptyList() else session.tasks,
                                 subagents = if (hasSubagents) eventSubagents ?: emptyList() else session.subagents,
                                 backgroundJobs = if (hasBackgroundJobs) eventBackgroundJobs ?: emptyList() else session.backgroundJobs,
                                 pendingQuestions = questions,
@@ -711,6 +762,8 @@ object SyncRepository {
                                 model = parseModelName(session.optJSONObject("model")),
                                 lastTurn = parseLastTurn(session.optJSONObject("lastTurn")),
                                 contextUsage = parseContextUsage(session.optJSONObject("contextUsage")),
+                                usage = parseSessionUsage(session.optJSONObject("usage")),
+                                tasks = parseTasks(session.optJSONArray("tasks")),
                                 subagents = parseSubagents(session.optJSONArray("subagents")),
                                 backgroundJobs = parseBackgroundJobs(session.optJSONArray("backgroundJobs")),
                                 pendingQuestions = parseQuestions(session.optJSONArray("pendingQuestions")),
@@ -754,6 +807,8 @@ object SyncRepository {
                         updatedAt = maxOf(session.updatedAt, old.updatedAt),
                         seenAt = session.seenAt ?: old.seenAt,
                         model = session.model ?: old.model,
+                        usage = session.usage ?: old.usage,
+                        tasks = session.tasks.ifEmpty { old.tasks },
                     )
                 } else {
                     session.copy(
@@ -763,6 +818,8 @@ object SyncRepository {
                         model = session.model ?: old.model,
                         lastTurn = session.lastTurn ?: old.lastTurn,
                         contextUsage = session.contextUsage ?: old.contextUsage,
+                        usage = session.usage ?: old.usage,
+                        tasks = session.tasks.ifEmpty { old.tasks },
                         subagents = session.subagents.ifEmpty { old.subagents },
                         backgroundJobs = session.backgroundJobs.ifEmpty { old.backgroundJobs },
                         pendingQuestions = session.pendingQuestions.ifEmpty { old.pendingQuestions },
@@ -1098,6 +1155,78 @@ object SyncRepository {
                         completedAt = item.optLong("completedAt").takeIf {
                             item.has("completedAt") && !item.isNull("completedAt") && it > 0
                         },
+                        usage = parseUsage(item.optJSONObject("usage")),
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun parseUsage(raw: JSONObject?): ChatUsage? {
+        if (raw == null) return null
+        val cache = raw.optJSONObject("cache")
+        val input = raw.optLong("input").coerceAtLeast(0)
+        val output = raw.optLong("output").coerceAtLeast(0)
+        val reasoning = raw.optLong("reasoning").coerceAtLeast(0)
+        val cacheRead = (if (raw.has("cacheRead")) raw.optLong("cacheRead") else cache?.optLong("read") ?: 0L).coerceAtLeast(0)
+        val cacheWrite = (if (raw.has("cacheWrite")) raw.optLong("cacheWrite") else cache?.optLong("write") ?: 0L).coerceAtLeast(0)
+        val cost = if (raw.has("cost") && !raw.isNull("cost")) {
+            raw.optDouble("cost").takeIf { !it.isNaN() && it.isFinite() }
+        } else null
+        return ChatUsage(input, output, reasoning, cacheRead, cacheWrite, cost)
+    }
+
+    private fun parseSessionUsage(raw: JSONObject?): SyncSessionUsage? {
+        if (raw == null) return null
+        val total = parseUsage(raw.optJSONObject("total")) ?: return null
+        val orchestrator = parseUsage(raw.optJSONObject("orchestrator")) ?: ChatUsage()
+        val subagents = parseUsage(raw.optJSONObject("subagents")) ?: ChatUsage()
+        return SyncSessionUsage(total = total, orchestrator = orchestrator, subagents = subagents)
+    }
+
+    private fun parseTasks(raw: JSONArray?): List<SyncTaskUsage> {
+        if (raw == null) return emptyList()
+        return buildList {
+            for (index in 0 until raw.length()) {
+                val item = raw.optJSONObject(index) ?: continue
+                val id = item.optString("id").takeIf { it.isNotBlank() } ?: continue
+                val orchestrator = parseUsage(item.optJSONObject("orchestrator")) ?: ChatUsage()
+                val subagents = parseTaskSubagents(item.optJSONArray("subagents"))
+                val total = parseUsage(item.optJSONObject("total")) ?: orchestrator
+                add(
+                    SyncTaskUsage(
+                        id = id,
+                        prompt = item.optString("prompt").takeIf { it.isNotBlank() },
+                        startedAt = item.optLong("startedAt").takeIf {
+                            item.has("startedAt") && !item.isNull("startedAt") && it > 0
+                        },
+                        completedAt = item.optLong("completedAt").takeIf {
+                            item.has("completedAt") && !item.isNull("completedAt") && it > 0
+                        },
+                        orchestrator = orchestrator,
+                        subagents = subagents,
+                        total = total,
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun parseTaskSubagents(raw: JSONArray?): List<SyncTaskSubagent> {
+        if (raw == null) return emptyList()
+        return buildList {
+            for (index in 0 until raw.length()) {
+                val item = raw.optJSONObject(index) ?: continue
+                val sessionId = item.optString("sessionId").takeIf { it.isNotBlank() } ?: continue
+                add(
+                    SyncTaskSubagent(
+                        sessionId = sessionId,
+                        parentSessionId = item.optString("parentSessionId").takeIf { it.isNotBlank() },
+                        agent = item.optString("agent").takeIf { it.isNotBlank() },
+                        title = item.optString("title").takeIf { it.isNotBlank() },
+                        description = item.optString("description").takeIf { it.isNotBlank() },
+                        status = item.optString("status").takeIf { it.isNotBlank() },
+                        usage = parseUsage(item.optJSONObject("usage")) ?: ChatUsage(),
                     ),
                 )
             }
