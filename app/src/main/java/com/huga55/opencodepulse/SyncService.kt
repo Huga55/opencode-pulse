@@ -175,7 +175,7 @@ class SyncService : Service() {
             override fun onMessage(webSocket: WebSocket, text: String) {
                 if (this@SyncService.webSocket !== webSocket) return
                 val data = SyncRepository.accept(text) ?: return
-                if (data.optString("type") == "event") postSessionNotification(data)
+                if (data.optString("type") == "event" && data.optBoolean("notify", true)) postSessionNotification(data)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
@@ -228,6 +228,7 @@ class SyncService : Service() {
     }
 
     private fun postSessionNotification(event: JSONObject) {
+        if (event.optBoolean("subagent", false)) return
         val projectName = event.optString("projectName", "OpenCode")
         val sessionName = event.optString("sessionTitle", "Session")
         val sessionId = event.optString("sessionId")
@@ -265,6 +266,21 @@ class SyncService : Service() {
             else -> {
                 val status = event.optString("status").ifBlank { event.optString("sessionStatus") }
                 if (status != "completed" && status != "error" && status != "cancelled") return
+                val subagents = event.optJSONArray("subagents")
+                if (subagents != null) {
+                    for (index in 0 until subagents.length()) {
+                        val item = subagents.optJSONObject(index) ?: continue
+                        val subagentStatus = item.optString("status")
+                        if (subagentStatus == "running" || subagentStatus == "waiting") return
+                    }
+                }
+                val jobs = event.optJSONArray("backgroundJobs")
+                if (jobs != null) {
+                    for (index in 0 until jobs.length()) {
+                        val item = jobs.optJSONObject(index) ?: continue
+                        if (item.optString("status") == "running") return
+                    }
+                }
                 notificationKey = "session:$sessionId"
                 body = when (status) {
                     "completed" -> localizedMessage("Response received", "Ответ готов")
