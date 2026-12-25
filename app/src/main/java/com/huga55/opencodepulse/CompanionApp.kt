@@ -1305,7 +1305,7 @@ private fun SessionCard(
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    listOfNotNull(project.name, created, relativeTime(session.updatedAt)).joinToString("  ·  "),
+                    listOfNotNull(project.name, session.backend?.takeIf { it == "codex" }?.let { "Codex" }, created, relativeTime(session.updatedAt)).joinToString("  ·  "),
                     Modifier.weight(1f),
                     color = Color(0xFF6F7782),
                     fontSize = 9.sp,
@@ -1529,7 +1529,7 @@ private fun SessionScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        listOf(project.name, project.model.ifBlank { localized("Default model", "Модель по умолчанию") }).joinToString(" · "),
+                        listOfNotNull(project.name, session.backend?.takeIf { it == "codex" }?.let { "Codex" }, project.model.ifBlank { localized("Default model", "Модель по умолчанию") }).joinToString(" · "),
                         Modifier.weight(1f),
                         color = PulseMuted,
                         fontSize = 10.sp,

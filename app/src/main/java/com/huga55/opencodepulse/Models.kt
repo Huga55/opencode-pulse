@@ -174,6 +174,7 @@ data class SyncSession(
     val updatedAt: Long,
     val createdAt: Long? = null,
     val group: String? = null,
+    val backend: String? = null,
     val seenAt: Long? = null,
     val historyReady: Boolean = true,
     val historyError: String? = null,
@@ -753,6 +754,7 @@ object SyncRepository {
                                     session.has("createdAt") && !session.isNull("createdAt") && it > 0
                                 },
                                 group = session.optString("group").takeIf { it.isNotBlank() },
+                                backend = session.optString("backend").takeIf { it.isNotBlank() },
                                 seenAt = session.optLong("seenAt").takeIf {
                                     session.has("seenAt") && !session.isNull("seenAt") && it > 0
                                 },
@@ -807,6 +809,7 @@ object SyncRepository {
                         updatedAt = maxOf(session.updatedAt, old.updatedAt),
                         seenAt = session.seenAt ?: old.seenAt,
                         model = session.model ?: old.model,
+                        backend = session.backend ?: old.backend,
                         usage = session.usage ?: old.usage,
                         tasks = session.tasks.ifEmpty { old.tasks },
                     )
@@ -816,6 +819,7 @@ object SyncRepository {
                         seenAt = session.seenAt ?: old.seenAt,
                         status = session.status ?: old.status,
                         model = session.model ?: old.model,
+                        backend = session.backend ?: old.backend,
                         lastTurn = session.lastTurn ?: old.lastTurn,
                         contextUsage = session.contextUsage ?: old.contextUsage,
                         usage = session.usage ?: old.usage,
