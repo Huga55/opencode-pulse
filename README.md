@@ -20,6 +20,16 @@ drop and resume the partial download instead of starting over. Media is fetched
 only from the paired desktop over the pinned TLS connection and only from the
 selected project folder, never from arbitrary hosts or folders.
 
+## Hidden waiting and background jobs
+
+When an agent finishes a turn but a background job is still running (background
+shell command, image/video generation, codemode or subagent), OpenCode keeps the
+work in its background job list and wakes the agent when the result arrives
+without spending tokens in between. OpenCode Pulse shows these jobs from
+`/api/experimental/job` and `experimental.job.updated` in the session header,
+session card and chat as “waiting for result”, so a session that is quietly
+waiting is clearly distinguishable from a crashed one.
+
 ## Pairing
 
 1. Put the phone and desktop on the same trusted Wi-Fi network.

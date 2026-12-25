@@ -1096,6 +1096,93 @@ private fun ActiveSubagentsCard(subagents: List<SyncSubagent>, modifier: Modifie
 }
 
 @Composable
+private fun ActiveBackgroundJobsCard(jobs: List<SyncBackgroundJob>, modifier: Modifier = Modifier) {
+    Column(
+        modifier.fillMaxWidth().background(Color(0xFF12161B), RoundedCornerShape(10.dp)).padding(horizontal = 11.dp, vertical = 9.dp),
+        verticalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            CircularProgressIndicator(Modifier.size(10.dp), strokeWidth = 1.5.dp, color = Color(0xFFF0C36A))
+            Spacer(Modifier.width(6.dp))
+            Text(
+                localized("Background task — waiting for result", "Фоновая задача — ждём результат"),
+                Modifier.weight(1f),
+                color = Color(0xFFF0C36A),
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Medium,
+            )
+        }
+        jobs.forEach { job ->
+            Row(verticalAlignment = Alignment.Top) {
+                Spacer(Modifier.width(4.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        backgroundJobKindLabel(job),
+                        color = PulseMuted,
+                        fontSize = 8.sp,
+                        letterSpacing = 0.3.sp,
+                    )
+                    Text(
+                        backgroundJobPrimary(job),
+                        Modifier.padding(top = 1.dp),
+                        color = Color(0xFFD2D9E2),
+                        fontSize = 10.sp,
+                        lineHeight = 14.sp,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    val secondary = backgroundJobSecondary(job)
+                    if (secondary != null) {
+                        Text(
+                            secondary,
+                            Modifier.padding(top = 1.dp),
+                            color = PulseMuted,
+                            fontSize = 9.sp,
+                            lineHeight = 13.sp,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    localized("Waiting", "Ждёт"),
+                    color = Color(0xFFF0C36A),
+                    fontSize = 8.sp,
+                )
+            }
+        }
+    }
+}
+
+private fun backgroundJobKindLabel(job: SyncBackgroundJob): String = when (job.kind) {
+    "shell" -> localizedSimple("BACKGROUND COMMAND", "ФОНОВАЯ КОМАНДА")
+    "subagent" -> localizedSimple("BACKGROUND SUBAGENT", "ФОНОВЫЙ СУБАГЕНТ")
+    "image" -> localizedSimple("IMAGE GENERATION", "ГЕНЕРАЦИЯ ИЗОБРАЖЕНИЯ")
+    "video" -> localizedSimple("VIDEO GENERATION", "ГЕНЕРАЦИЯ ВИДЕО")
+    "codemode" -> localizedSimple("BACKGROUND PROGRAM", "ФОНОВАЯ ПРОГРАММА")
+    else -> localizedSimple("BACKGROUND JOB", "ФОНОВАЯ ЗАДАЧА")
+}
+
+private fun backgroundJobPrimary(job: SyncBackgroundJob): String =
+    job.title?.trim()?.takeIf { it.isNotBlank() }
+        ?: job.description?.trim()?.takeIf { it.isNotBlank() }
+        ?: job.command?.trim()?.takeIf { it.isNotBlank() }
+        ?: job.path?.trim()?.takeIf { it.isNotBlank() }
+        ?: job.agent?.trim()?.takeIf { it.isNotBlank() }
+        ?: job.kind
+
+private fun backgroundJobSecondary(job: SyncBackgroundJob): String? {
+    val primary = backgroundJobPrimary(job)
+    return listOfNotNull(
+        job.command?.trim()?.takeIf { it.isNotBlank() && it != primary },
+        job.agent?.trim()?.takeIf { it.isNotBlank() && it != primary },
+        job.description?.trim()?.takeIf { it.isNotBlank() && it != primary },
+        job.path?.trim()?.takeIf { it.isNotBlank() && it != primary },
+    ).firstOrNull()
+}
+
+@Composable
 private fun SessionCard(
     project: SyncProject,
     session: SyncSession,
@@ -1107,6 +1194,7 @@ private fun SessionCard(
     val lastAssistant = session.messages.lastOrNull { it.role == "assistant" }
     val effectiveStatus = session.status?.let { sessionStatusToMessageStatus(it) } ?: lastAssistant?.status
     val activeSubagents = session.subagents.filter { it.isActive }
+    val activeBackgroundJobs = session.backgroundJobs.filter { it.isActive }
     val statusColor = when (effectiveStatus) {
         "running" -> Color(0xFF9BB5E8)
         "error" -> Color(0xFFE7A198)
@@ -1165,6 +1253,23 @@ private fun SessionCard(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
+            if (activeBackgroundJobs.isNotEmpty()) {
+                Spacer(Modifier.height(6.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(Modifier.size(11.dp), strokeWidth = 1.5.dp, color = Color(0xFFF0C36A))
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        localized("Waiting for background task: ", "Ожидает фоновую задачу: ") +
+                            backgroundJobPrimary(activeBackgroundJobs.first()),
+                        Modifier.weight(1f),
+                        color = Color(0xFFF0C36A),
+                        fontSize = 9.sp,
+                        lineHeight = 13.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
             if (activeSubagents.isNotEmpty()) {
                 Spacer(Modifier.height(6.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1262,6 +1367,7 @@ private fun SessionScreen(
         session.messages.lastOrNull()?.let { it.role == "assistant" && it.status == "running" } == true
     val feed = remember(session.messages, isRussian) { buildSessionFeed(session.messages) }
     val activeSubagents = session.subagents.filter { it.isActive }
+    val activeBackgroundJobs = session.backgroundJobs.filter { it.isActive }
     val activeSubagentSummary = run {
         val more = activeSubagents.size - 2
         subagentPreview(activeSubagents) + if (more > 0) "  +$more" else ""
@@ -1425,6 +1531,19 @@ private fun SessionScreen(
                         Icon(Icons.Filled.KeyboardArrowDown, localized("Change model", "Сменить модель"), tint = Color(0xFF9EB47A), modifier = Modifier.size(14.dp))
                     }
                 }
+                if (activeBackgroundJobs.isNotEmpty()) {
+                    Row(Modifier.padding(top = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(10.dp), strokeWidth = 1.5.dp, color = Color(0xFFF0C36A))
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            localized("Waiting: ", "Ожидание: ") + backgroundJobPrimary(activeBackgroundJobs.first()),
+                            color = Color(0xFFF0C36A),
+                            fontSize = 9.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
                 if (activeSubagents.isNotEmpty()) {
                     Row(Modifier.padding(top = 3.dp), verticalAlignment = Alignment.CenterVertically) {
                         CircularProgressIndicator(Modifier.size(10.dp), strokeWidth = 1.5.dp, color = Color(0xFF9BB5E8))
@@ -1456,10 +1575,16 @@ private fun SessionScreen(
         }
         HorizontalDivider(color = PulseLine)
         Column(Modifier.weight(1f).fillMaxWidth()) {
+            if (activeBackgroundJobs.isNotEmpty()) {
+                ActiveBackgroundJobsCard(
+                    activeBackgroundJobs,
+                    Modifier.padding(start = 14.dp, end = 14.dp, top = 10.dp),
+                )
+            }
             if (activeSubagents.isNotEmpty()) {
                 ActiveSubagentsCard(
                     activeSubagents,
-                    Modifier.padding(start = 14.dp, end = 14.dp, top = 10.dp),
+                    Modifier.padding(start = 14.dp, end = 14.dp, top = if (activeBackgroundJobs.isNotEmpty()) 6.dp else 10.dp),
                 )
             }
             Box(Modifier.weight(1f).fillMaxWidth()) {

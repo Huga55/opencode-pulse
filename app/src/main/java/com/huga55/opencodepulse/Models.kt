@@ -107,6 +107,26 @@ data class SyncSubagent(
         get() = status == "running" || status == "waiting"
 }
 
+data class SyncBackgroundJob(
+    val id: String,
+    val sessionId: String,
+    val kind: String,
+    val status: String,
+    val title: String? = null,
+    val command: String? = null,
+    val shellId: String? = null,
+    val childSessionId: String? = null,
+    val agent: String? = null,
+    val description: String? = null,
+    val path: String? = null,
+    val startedAt: Long? = null,
+    val completedAt: Long? = null,
+    val updatedAt: Long? = null,
+) {
+    val isActive: Boolean
+        get() = status == "running"
+}
+
 data class SyncSession(
     val id: String,
     val title: String,
@@ -121,6 +141,7 @@ data class SyncSession(
     val lastTurn: SyncLastTurn? = null,
     val contextUsage: SyncContextUsage? = null,
     val subagents: List<SyncSubagent> = emptyList(),
+    val backgroundJobs: List<SyncBackgroundJob> = emptyList(),
     val pendingQuestions: List<ChatQuestion> = emptyList(),
     val pendingPermissions: List<ChatPermission> = emptyList(),
     val messages: List<ChatMessage>,
@@ -517,6 +538,8 @@ object SyncRepository {
             val eventContextUsage = if (hasContextUsage) parseContextUsage(event.optJSONObject("contextUsage")) else null
             val hasSubagents = event.has("subagents") && !event.isNull("subagents")
             val eventSubagents = if (hasSubagents) parseSubagents(event.optJSONArray("subagents")) else null
+            val hasBackgroundJobs = event.has("backgroundJobs") && !event.isNull("backgroundJobs")
+            val eventBackgroundJobs = if (hasBackgroundJobs) parseBackgroundJobs(event.optJSONArray("backgroundJobs")) else null
             val projects = sortProjects(current.projects.map { project ->
                 if (project.name != projectName) project else project.copy(
                     sessions = project.sessions.map sessionLoop@ { session ->
@@ -557,6 +580,7 @@ object SyncRepository {
                                     seenAt = eventSeenAt ?: session.seenAt,
                                     contextUsage = if (hasContextUsage) eventContextUsage else session.contextUsage,
                                     subagents = if (hasSubagents) eventSubagents ?: emptyList() else session.subagents,
+                                    backgroundJobs = if (hasBackgroundJobs) eventBackgroundJobs ?: emptyList() else session.backgroundJobs,
                                     pendingQuestions = questions,
                                     pendingPermissions = permissions,
                                     updatedAt = System.currentTimeMillis(),
@@ -642,6 +666,8 @@ object SyncRepository {
                                 title = title,
                                 status = eventSessionStatus ?: session.status,
                                 seenAt = eventSeenAt ?: if (seenNow) updatedAt else session.seenAt,
+                                subagents = if (hasSubagents) eventSubagents ?: emptyList() else session.subagents,
+                                backgroundJobs = if (hasBackgroundJobs) eventBackgroundJobs ?: emptyList() else session.backgroundJobs,
                                 pendingQuestions = questions,
                                 pendingPermissions = permissions,
                                 updatedAt = updatedAt,
@@ -686,6 +712,7 @@ object SyncRepository {
                                 lastTurn = parseLastTurn(session.optJSONObject("lastTurn")),
                                 contextUsage = parseContextUsage(session.optJSONObject("contextUsage")),
                                 subagents = parseSubagents(session.optJSONArray("subagents")),
+                                backgroundJobs = parseBackgroundJobs(session.optJSONArray("backgroundJobs")),
                                 pendingQuestions = parseQuestions(session.optJSONArray("pendingQuestions")),
                                 pendingPermissions = parsePermissions(session.optJSONArray("pendingPermissions")),
                                 messages = parseMessages(session.optJSONArray("messages")),
@@ -737,6 +764,7 @@ object SyncRepository {
                         lastTurn = session.lastTurn ?: old.lastTurn,
                         contextUsage = session.contextUsage ?: old.contextUsage,
                         subagents = session.subagents.ifEmpty { old.subagents },
+                        backgroundJobs = session.backgroundJobs.ifEmpty { old.backgroundJobs },
                         pendingQuestions = session.pendingQuestions.ifEmpty { old.pendingQuestions },
                         pendingPermissions = session.pendingPermissions.ifEmpty { old.pendingPermissions },
                         messages = session.messages.ifEmpty { old.messages },
@@ -1010,6 +1038,41 @@ object SyncRepository {
             },
             compacted = if (raw.has("compacted") && !raw.isNull("compacted")) raw.optBoolean("compacted") else null,
         )
+    }
+
+    private fun parseBackgroundJobs(raw: JSONArray?): List<SyncBackgroundJob> {
+        if (raw == null) return emptyList()
+        return buildList {
+            for (index in 0 until raw.length()) {
+                val item = raw.optJSONObject(index) ?: continue
+                val id = item.optString("id").takeIf { it.isNotBlank() } ?: continue
+                val sessionId = item.optString("sessionId").takeIf { it.isNotBlank() } ?: continue
+                add(
+                    SyncBackgroundJob(
+                        id = id,
+                        sessionId = sessionId,
+                        kind = item.optString("kind").takeIf { it.isNotBlank() } ?: "shell",
+                        status = item.optString("status").takeIf { it.isNotBlank() } ?: "running",
+                        title = item.optString("title").takeIf { it.isNotBlank() },
+                        command = item.optString("command").takeIf { it.isNotBlank() },
+                        shellId = item.optString("shellId").takeIf { it.isNotBlank() },
+                        childSessionId = item.optString("childSessionId").takeIf { it.isNotBlank() },
+                        agent = item.optString("agent").takeIf { it.isNotBlank() },
+                        description = item.optString("description").takeIf { it.isNotBlank() },
+                        path = item.optString("path").takeIf { it.isNotBlank() },
+                        startedAt = item.optLong("startedAt").takeIf {
+                            item.has("startedAt") && !item.isNull("startedAt") && it > 0
+                        },
+                        completedAt = item.optLong("completedAt").takeIf {
+                            item.has("completedAt") && !item.isNull("completedAt") && it > 0
+                        },
+                        updatedAt = item.optLong("updatedAt").takeIf {
+                            item.has("updatedAt") && !item.isNull("updatedAt") && it > 0
+                        },
+                    ),
+                )
+            }
+        }
     }
 
     private fun parseSubagents(raw: JSONArray?): List<SyncSubagent> {
