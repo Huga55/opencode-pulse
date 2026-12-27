@@ -1054,42 +1054,90 @@ private fun SessionGroupHeader(
 }
 
 @Composable
-private fun ActiveSubagentsCard(subagents: List<SyncSubagent>, modifier: Modifier = Modifier) {
+private fun ActiveSubagentsCard(
+    subagents: List<SyncSubagent>,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val countLabel = if (subagents.size == 1) {
+        localized("1 subagent working", "1 субагент работает")
+    } else {
+        localized("${subagents.size} subagents working", "Субагентов: ${subagents.size} — работают")
+    }
+    val more = subagents.size - 2
+    val previewText = subagentPreview(subagents) + if (more > 0) "  +$more" else ""
     Column(
-        modifier.fillMaxWidth().background(Color(0xFF12151A), RoundedCornerShape(10.dp)).padding(horizontal = 11.dp, vertical = 9.dp),
-        verticalArrangement = Arrangement.spacedBy(7.dp),
+        modifier.fillMaxWidth().background(Color(0xFF12151A), RoundedCornerShape(10.dp)),
     ) {
-        subagents.forEach { subagent ->
-            Row(verticalAlignment = Alignment.Top) {
-                CircularProgressIndicator(Modifier.size(11.dp), strokeWidth = 1.5.dp, color = Color(0xFF9BB5E8))
-                Spacer(Modifier.width(7.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        subagentPrimary(subagent),
-                        color = Color(0xFFC9D2BC),
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    subagentSecondary(subagent)?.let { detail ->
+        Row(
+            Modifier.fillMaxWidth().clickable(onClick = onToggle).padding(horizontal = 11.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            CircularProgressIndicator(Modifier.size(10.dp), strokeWidth = 1.5.dp, color = Color(0xFF9BB5E8))
+            Spacer(Modifier.width(6.dp))
+            Text(
+                countLabel,
+                color = Color(0xFF9BB5E8),
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                previewText,
+                Modifier.weight(1f),
+                color = PulseMuted,
+                fontSize = 9.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.width(4.dp))
+            Icon(
+                if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                if (expanded) localized("Collapse subagents", "Свернуть субагентов") else localized("Expand subagents", "Развернуть субагентов"),
+                tint = PulseMuted,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+        if (expanded) {
+            Column(
+                Modifier.padding(start = 11.dp, end = 11.dp, bottom = 9.dp, top = 1.dp),
+                verticalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                subagents.forEach { subagent ->
+                    Row(verticalAlignment = Alignment.Top) {
+                        CircularProgressIndicator(Modifier.size(11.dp), strokeWidth = 1.5.dp, color = Color(0xFF9BB5E8))
+                        Spacer(Modifier.width(7.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                subagentPrimary(subagent),
+                                color = Color(0xFFC9D2BC),
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            subagentSecondary(subagent)?.let { detail ->
+                                Text(
+                                    detail,
+                                    Modifier.padding(top = 1.dp),
+                                    color = PulseMuted,
+                                    fontSize = 9.sp,
+                                    lineHeight = 13.sp,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        Spacer(Modifier.width(6.dp))
                         Text(
-                            detail,
-                            Modifier.padding(top = 1.dp),
-                            color = PulseMuted,
-                            fontSize = 9.sp,
-                            lineHeight = 13.sp,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
+                            if (subagent.status == "waiting") localized("Waiting", "Ждёт") else localized("Working", "Работает"),
+                            color = Color(0xFF9BB5E8),
+                            fontSize = 8.sp,
                         )
                     }
                 }
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    if (subagent.status == "waiting") localized("Waiting", "Ждёт") else localized("Working", "Работает"),
-                    color = Color(0xFF9BB5E8),
-                    fontSize = 8.sp,
-                )
             }
         }
     }
@@ -1361,6 +1409,7 @@ private fun SessionScreen(
     var replyBusyId by remember { mutableStateOf<String?>(null) }
     var replyError by remember { mutableStateOf<String?>(null) }
     var replyErrorId by remember { mutableStateOf<String?>(null) }
+    var activeSubagentsExpanded by rememberSaveable(session.id) { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var renameDraft by remember { mutableStateOf(session.title) }
     var renameBusy by remember { mutableStateOf(false) }
@@ -1594,7 +1643,9 @@ private fun SessionScreen(
             if (activeSubagents.isNotEmpty()) {
                 ActiveSubagentsCard(
                     activeSubagents,
-                    Modifier.padding(start = 14.dp, end = 14.dp, top = if (activeBackgroundJobs.isNotEmpty()) 6.dp else 10.dp),
+                    expanded = activeSubagentsExpanded,
+                    onToggle = { activeSubagentsExpanded = !activeSubagentsExpanded },
+                    modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = if (activeBackgroundJobs.isNotEmpty()) 6.dp else 10.dp),
                 )
             }
             Box(Modifier.weight(1f).fillMaxWidth()) {
